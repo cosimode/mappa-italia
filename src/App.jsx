@@ -1,76 +1,101 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { supabase } from './supabaseClient';
-import { MapContainer, TileLayer, GeoJSON } from 'react-leaflet';
+import { MapContainer, GeoJSON } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import * as topojson from 'topojson-client';
 import { ACHIEVEMENTS_LIST, calculateAchievements } from './utils/achievements.jsx';
+import MapUtilities from './components/MapUtilities';
 import './App.css';
 
-// Importazioni Modulari
-import MapUtilities from './components/MapUtilities';
-
+// Evidenziatori: i colori nuovi che si salvano da ora in poi
 const PALETTE = [
-    { color: '#FF5733', name: 'Coral' },
-    { color: '#FFBD33', name: 'Mustard' },
-    { color: '#33FF57', name: 'Green' },
-    { color: '#335BFF', name: 'Azure' },
-    { color: '#8E33FF', name: 'Purple' },
-    { color: '#FF33A8', name: 'Pink' },
-    { color: '#2ecc71', name: 'Emerald' },
-    { color: '#34495e', name: 'Asphalt' }
+    { color: '#ff4f9a', name: 'Rosa' },
+    { color: '#ffd23f', name: 'Giallo' },
+    { color: '#3fd7a0', name: 'Menta' },
+    { color: '#3d63ff', name: 'Blu' },
+    { color: '#ff7a2f', name: 'Arancio' },
+    { color: '#9b6bff', name: 'Viola' },
+    { color: '#e2412f', name: 'Rosso' },
+    { color: '#1b1b19', name: 'Inchiostro' }
 ];
 
+// I colori della vecchia grafica restano nel database: li mostriamo con la tinta nuova più vicina
+const OLD_COLORS = {
+    '#ff5733': '#ff7a2f', '#ffbd33': '#ffd23f', '#33ff57': '#3fd7a0', '#335bff': '#3d63ff',
+    '#8e33ff': '#9b6bff', '#ff33a8': '#ff4f9a', '#2ecc71': '#3fd7a0', '#34495e': '#1b1b19'
+};
+const showColor = (c) => (c && OLD_COLORS[c.toLowerCase()]) || c || PALETTE[0].color;
+
+const getComuneId = (feature) => feature.properties.com_istat_code || feature.properties.pro_com_t || feature.properties.name;
+const fmt = (n) => n.toLocaleString('it-IT');
+
+// Stili della mappa
+const BASE_STYLE = { fillColor: '#f4f1ea', fillOpacity: 1, color: '#1b1b19', opacity: 0.32, weight: 0.4 };
+const styleFor = (visit, highlighted) => ({
+    ...BASE_STYLE,
+    ...(visit ? { fillColor: showColor(visit.color), fillOpacity: 0.92, opacity: 0.55, weight: 0.5 } : {}),
+    ...(highlighted ? { color: '#1b1b19', opacity: 1, weight: 2.5 } : {})
+});
+
+// Finestra modale: definita fuori da App così i campi al suo interno non perdono il focus
+function Overlay({ onClose, children, wide }) {
+    useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [onClose]);
+    return (
+        <div className="overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+            <div className={`sheet ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true">{children}</div>
+        </div>
+    );
+}
+
 function App() {
-    // --- STATO CONDIVISIONE ---
+    // --- CONDIVISIONE ---
     const [isReadOnly, setIsReadOnly] = useState(false);
-    const [sharedUsername, setSharedUsername] = useState(null); // Per il titolo "Mappa di..."
+    const [sharedUsername, setSharedUsername] = useState(null);
+
     // --- STATO GENERALE ---
     const [session, setSession] = useState(null);
     const [geoData, setGeoData] = useState(null);
+    const [mapError, setMapError] = useState(false);
+    const [lines, setLines] = useState(null);        // confini regionali e costa, ripassati a inchiostro
+    const [postcardBusy, setPostcardBusy] = useState(false);
     const [visited, setVisited] = useState({});
     const [selectedColor, setSelectedColor] = useState(PALETTE[0].color);
 
-    // --- STATO CLASSIFICA (LEADERBOARD) ---
+    // --- CLASSIFICA E OBIETTIVI ---
     const [leaderboard, setLeaderboard] = useState([]);
     const [leaderboardModal, setLeaderboardModal] = useState(false);
-
-    // --- STATO OBIETTIVI (ACHIEVEMENTS) ---
     const [achievementsModal, setAchievementsModal] = useState(false);
     const [unlockedAchievements, setUnlockedAchievements] = useState([]);
-    const [notification, setNotification] = useState(null); // <--- NUOVO
-    const isFirstRun = useRef(true); // <--- NUOVO: Serve per non mostrare notifiche appena apri il sito
-
-    // Ref per il "Silenzio Stampa"
+    const [notification, setNotification] = useState(null);
     const isSilenced = useRef(true);
 
-    // RESETTA IL SILENZIATORE AL LOGIN
-    // Ogni volta che cambia la sessione (login/logout), attiviamo il silenzio per 2.5 secondi
+    // Per 2,5 secondi dopo login/logout non mostriamo notifiche di obiettivi "vecchi"
     useEffect(() => {
         isSilenced.current = true;
-        const timer = setTimeout(() => {
-            isSilenced.current = false;
-        }, 2500);
+        const timer = setTimeout(() => { isSilenced.current = false; }, 2500);
         return () => clearTimeout(timer);
     }, [session]);
 
-    // --- STATO UI MOBILE ---
+    // --- UI ---
     const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
-
-    // --- STATO DATI GEOGRAFICI & STATISTICHE ---
-    const [regions, setRegions] = useState([]);
-    const [provinces, setProvinces] = useState([]);
-    const [statsResults, setStatsResults] = useState([]);
+    const [statsModal, setStatsModal] = useState(false);
     const [statsType, setStatsType] = useState('region');
-    const [statsSelection, setStatsSelection] = useState('');
+    const [infoModal, setInfoModal] = useState(false);
+    const [modal, setModal] = useState({ isOpen: false, type: null, feature: null });
+    const [visitDate, setVisitDate] = useState('');
+    const [useDate, setUseDate] = useState(false);
 
-    // --- STATO RICERCA E MAPPA ---
+    // --- RICERCA E MAPPA ---
     const [searchText, setSearchText] = useState('');
-    const [searchResults, setSearchResults] = useState([]);
     const [mapCenter, setMapCenter] = useState(null);
     const [highlightedId, setHighlightedId] = useState(null);
 
-    // --- STATO AUTH ---
+    // --- AUTH ---
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [username, setUsername] = useState('');
@@ -79,813 +104,605 @@ function App() {
     const [authMessage, setAuthMessage] = useState(null);
     const [authError, setAuthError] = useState(false);
 
-    // --- STATO MODALI ---
-    const [modal, setModal] = useState({ isOpen: false, type: null, feature: null });
-    const [statsModal, setStatsModal] = useState(false);
-    const [infoModal, setInfoModal] = useState(false);
-    const [visitDate, setVisitDate] = useState('');
-    const [useDate, setUseDate] = useState(false);
-
-    // --- REFS ---
+    // --- REFS (servono ai gestori della mappa, che non vengono ricreati) ---
     const visitedRef = useRef({});
-    useEffect(() => { visitedRef.current = visited; }, [visited]);
     const colorRef = useRef(selectedColor);
-    useEffect(() => { colorRef.current = selectedColor; }, [selectedColor]);
     const highlightRef = useRef(null);
-    useEffect(() => { highlightRef.current = highlightedId; }, [highlightedId]);
     const sessionRef = useRef(null);
+    const readOnlyRef = useRef(false);
+    const layersById = useRef(new Map());
+    const prevVisited = useRef({});
+    useEffect(() => { colorRef.current = selectedColor; }, [selectedColor]);
     useEffect(() => { sessionRef.current = session; }, [session]);
+    useEffect(() => { readOnlyRef.current = isReadOnly; }, [isReadOnly]);
 
     // --- CALCOLI ---
-    const totalComuni = geoData ? geoData.features.length : 7904;
+    const totalComuni = geoData ? geoData.features.length : 7896;
     const visitedCount = Object.keys(visited).length;
-    const progressPercentage = totalComuni > 0 ? ((visitedCount / totalComuni) * 100).toFixed(2) : 0;
+    const progress = totalComuni > 0 ? (visitedCount / totalComuni) * 100 : 0;
 
-    // --- EFFETTO CALCOLO OBIETTIVI E NOTIFICHE ---
+    const notify = (n, ms = 4000) => { setNotification(n); setTimeout(() => setNotification(null), ms); };
+
+    // --- OBIETTIVI ---
     useEffect(() => {
         const calculated = calculateAchievements(visited, geoData);
-
-        // Se siamo in fase di "Silenzio" (Appena aperto o Appena loggato)
-        // Salviamo lo stato SENZA mostrare notifiche.
-        if (isSilenced.current) {
-            setUnlockedAchievements(calculated);
-            return;
-        }
-
-        // Logica normale: se c'è un nuovo obiettivo, mostra notifica
-        if (calculated.length > unlockedAchievements.length) {
+        if (!isSilenced.current && calculated.length > unlockedAchievements.length) {
             const newId = calculated.find(id => !unlockedAchievements.includes(id));
-
-            if (newId) {
-                const badgeDetails = ACHIEVEMENTS_LIST.find(a => a.id === newId);
-                setNotification(badgeDetails);
-                setTimeout(() => setNotification(null), 4000);
-            }
+            const badge = ACHIEVEMENTS_LIST.find(a => a.id === newId);
+            if (badge) notify({ kind: 'badge', ...badge });
         }
-
         setUnlockedAchievements(calculated);
-
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [visited, geoData]);
 
-    // 1. INIT & AUTH & CONDIVISIONE
+    // --- RICOLORA SOLO I COMUNI CAMBIATI (prima si ridisegnavano tutti i 7.896) ---
     useEffect(() => {
-        // SPOSTATO IN CIMA: Carica la classifica subito per TUTTI (Ospiti e Proprietari)
-        fetchLeaderboard();
+        visitedRef.current = visited;
+        const before = prevVisited.current;
+        const changed = new Set([...Object.keys(before), ...Object.keys(visited)]);
+        changed.forEach(id => {
+            if (before[id]?.color === visited[id]?.color && !!before[id] === !!visited[id]) return;
+            layersById.current.get(id)?.setStyle(styleFor(visited[id], id === highlightRef.current));
+        });
+        prevVisited.current = visited;
+    }, [visited, geoData]);
 
+    useEffect(() => {
+        const old = highlightRef.current;
+        highlightRef.current = highlightedId;
+        if (old) layersById.current.get(old)?.setStyle(styleFor(visitedRef.current[old], false));
+        if (highlightedId) {
+            const layer = layersById.current.get(highlightedId);
+            layer?.setStyle(styleFor(visitedRef.current[highlightedId], true));
+            layer?.bringToFront();
+        }
+    }, [highlightedId]);
+
+    // --- AVVIO, AUTH E CONDIVISIONE ---
+    useEffect(() => {
+        fetchLeaderboard();
         const params = new URLSearchParams(window.location.search);
         const sharedUserId = params.get('u');
-        const sharedName = params.get('n');
-
-        // Variabile per gestire la disiscrizione in modo sicuro
         let authListener = null;
 
         if (sharedUserId) {
-            // --- MODALITÀ OSPITE ---
             setIsReadOnly(true);
-            setSharedUsername(sharedName || 'Un viaggiatore');
+            setSharedUsername(params.get('n') || 'Un viaggiatore');
             fetchVisitedPlaces(sharedUserId);
         } else {
-            // --- MODALITÀ PROPRIETARIO ---
             supabase.auth.getSession().then(({ data: { session } }) => {
                 setSession(session);
                 if (session) fetchVisitedPlaces(session.user.id);
             });
-
             const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
                 setSession(session);
                 if (session) fetchVisitedPlaces(session.user.id);
                 else setVisited({});
             });
-            // Salviamo la sottoscrizione nella variabile invece di fare return subito
             authListener = subscription;
         }
-
-        // Funzione di pulizia finale corretta
-        return () => {
-            if (authListener) authListener.unsubscribe();
-        };
+        return () => { if (authListener) authListener.unsubscribe(); };
     }, []);
 
-    // 2. FETCH CLASSIFICA
     const fetchLeaderboard = async () => {
         try {
             const { data, error } = await supabase.rpc('get_leaderboard');
-            if (!error && data) {
-                setLeaderboard(data);
-            }
+            if (!error && data) setLeaderboard(data);
         } catch (err) {
-            console.error("Errore classifica:", err);
+            console.error('Errore classifica:', err);
         }
     };
 
-    // 3. CARICA I DATI DAL DATABASE
     const fetchVisitedPlaces = async (userId) => {
-        const { data, error } = await supabase
-            .from('visited_places')
-            .select('*')
-            .eq('user_id', userId);
-
-        if (error) {
-            console.error('Errore caricamento:', error);
-        } else if (data) {
-            const visitedMap = {};
-            data.forEach(item => {
-                visitedMap[item.comune_id] = { color: item.color, date: item.visit_date };
-            });
-            setVisited(visitedMap);
-        }
+        const { data, error } = await supabase.from('visited_places').select('*').eq('user_id', userId);
+        if (error) { console.error('Errore caricamento:', error); return; }
+        const map = {};
+        (data || []).forEach(item => { map[item.comune_id] = { color: item.color, date: item.visit_date }; });
+        setVisited(map);
     };
 
-    // 4. CARICAMENTO MAPPA
+    // --- CARICAMENTO CONFINI ---
     useEffect(() => {
-        fetch('https://raw.githubusercontent.com/openpolis/geojson-italy/master/topojson/limits_IT_municipalities.topo.json')
-            .then(res => res.json())
+        // Confini ISTAT (elaborazione Openpolis) salvati nel progetto; se mancano, li prende dalla fonte originale
+        const local = `${import.meta.env.BASE_URL}data/comuni.topo.json`;
+        const remote = 'https://raw.githubusercontent.com/openpolis/geojson-italy/master/topojson/limits_IT_municipalities.topo.json';
+        const get = (url) => fetch(url).then(res => { if (!res.ok) throw new Error(res.status); return res.json(); });
+        get(local).catch(() => get(remote))
             .then(data => {
-                const keyName = Object.keys(data.objects)[0];
-                const comuni = topojson.feature(data, data.objects[keyName]);
-                setTimeout(() => {
-                    comuni.features.sort((a, b) => a.properties.name.localeCompare(b.properties.name));
-                    setGeoData(comuni);
-
-                    const uniqueRegions = new Set();
-                    const uniqueProvinces = new Set();
-                    comuni.features.forEach(f => {
-                        uniqueRegions.add(f.properties.reg_name);
-                        uniqueProvinces.add(f.properties.prov_name);
-                    });
-                    setRegions(Array.from(uniqueRegions).sort());
-                    setProvinces(Array.from(uniqueProvinces).sort());
-                }, 0);
-            });
+                const obj = data.objects[Object.keys(data.objects)[0]];
+                const comuni = topojson.feature(data, obj);
+                comuni.features.forEach(f => { f.properties.c = centroidOf(f.geometry); });
+                comuni.features.sort((a, b) => a.properties.name.localeCompare(b.properties.name));
+                setLines({
+                    regions: topojson.mesh(data, obj, (a, b) => a !== b && a.properties.reg_name !== b.properties.reg_name),
+                    coast: topojson.mesh(data, obj, (a, b) => a === b)
+                });
+                setGeoData(comuni);
+            })
+            .catch(() => setMapError(true));
     }, []);
 
-    // LOGICA AUTH
+    // --- AUTH ---
     const handleAuth = async (e) => {
         e.preventDefault();
-        setLoading(true);
-        setAuthMessage(null);
-        setAuthError(false);
-
+        setLoading(true); setAuthMessage(null); setAuthError(false);
         try {
             if (isLoginMode) {
                 const { error } = await supabase.auth.signInWithPassword({ email, password });
                 if (error) throw error;
             } else {
-                if (!username) { throw new Error("Inserisci un nome utente."); }
+                if (!username) throw new Error('Scegli un nome utente.');
                 const { data, error } = await supabase.auth.signUp({
-                    email,
-                    password,
+                    email, password,
                     options: {
-                        emailRedirectTo: window.location.origin.includes('localhost')
-                            ? 'http://localhost:5173'
-                            : 'https://cosimode.github.io/mappa-italia/',
-                        data: { username: username }
+                        emailRedirectTo: window.location.origin.includes('localhost') ? 'http://localhost:5173' : 'https://cosimode.github.io/mappa-italia/',
+                        data: { username }
                     }
                 });
                 if (error) throw error;
-                if (!data.session) {
-                    setAuthMessage("Controlla la tua email per confermare l'account.");
-                    setAuthError(false);
-                }
+                if (!data.session) setAuthMessage("Ti ho mandato un'email: conferma l'account e poi accedi.");
             }
         } catch (error) {
-            setAuthMessage(error.message);
-            setAuthError(true);
+            setAuthMessage(error.message); setAuthError(true);
         } finally {
             setLoading(false);
         }
     };
 
     const handleDeleteAccount = async () => {
-        if (!window.confirm("SEI SICURO? Questa azione cancellerà per sempre il tuo account e la tua mappa. Non si può annullare.")) return;
-
+        if (!window.confirm('Vuoi davvero eliminare il tuo account? La tua mappa verrà cancellata per sempre.')) return;
         setLoading(true);
         const { error } = await supabase.rpc('delete_own_account');
-
-        if (error) {
-            alert("Errore eliminazione: " + error.message);
-        } else {
-            await supabase.auth.signOut();
-            setSession(null);
-            alert("Account eliminato correttamente.");
-        }
+        if (error) alert('Errore eliminazione: ' + error.message);
+        else { await supabase.auth.signOut(); setSession(null); }
         setLoading(false);
     };
 
     const handleLogout = async () => await supabase.auth.signOut();
 
-    // --- FUNZIONE GPS (POTENZIATA) ---
+    // --- GPS ---
     const handleGPS = () => {
-        if (!navigator.geolocation) {
-            alert("Il tuo browser non supporta il GPS.");
-            return;
-        }
+        if (!navigator.geolocation) { alert('Il tuo browser non supporta la posizione.'); return; }
         if (!geoData) return;
-
         setLoading(true);
-
-        // Opzioni per forzare la massima precisione
-        const options = {
-            enableHighAccuracy: true, // Usa GPS reale se disponibile
-            timeout: 10000,           // Aspetta fino a 10 secondi per avere il segnale migliore
-            maximumAge: 0             // IMPORTANTE: Ignora la posizione vecchia in cache
-        };
-
         navigator.geolocation.getCurrentPosition(
-            (position) => {
-                const { latitude, longitude, accuracy } = position.coords;
-
-                console.log(`Precisione rilevata: ${accuracy} metri`);
-
-                // Cerca il comune corrispondente
-                const foundFeature = geoData.features.find(feature =>
-                    isPointInFeature(latitude, longitude, feature)
-                );
-
+            ({ coords }) => {
+                const found = geoData.features.find(f => isPointInFeature(coords.latitude, coords.longitude, f));
                 setLoading(false);
-
-                if (foundFeature) {
-                    handleMapClick(foundFeature);
-
-                    // Zooma sul comune trovato
-                    const layer = L.geoJSON(foundFeature);
-                    setMapCenter(layer.getBounds().getCenter());
-                } else {
-                    alert("Non riesco a trovare il comune esatto. Riprova vicino a una finestra!");
-                }
+                if (found) { handleMapClick(found); setMapCenter(L.geoJSON(found).getBounds().getCenter()); }
+                else alert('Non trovo il comune in cui ti trovi. Riprova tra poco.');
             },
             (error) => {
                 setLoading(false);
-                console.error(error);
-                let errorMsg = "Errore GPS.";
-                if (error.code === 1) errorMsg = "Permesso GPS negato.";
-                if (error.code === 2) errorMsg = "Segnale GPS assente (sei al chiuso?).";
-                if (error.code === 3) errorMsg = "Tempo scaduto per il GPS.";
-                alert(errorMsg);
+                const msg = { 1: 'Permesso per la posizione negato.', 2: 'Segnale assente: sei al chiuso?', 3: 'Tempo scaduto per la posizione.' };
+                alert(msg[error.code] || 'Errore di posizione.');
             },
-            options // Passiamo le nuove opzioni
+            { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
         );
     };
 
-    // 5. LOGICA STATISTICHE UTENTE
-    useEffect(() => {
-        if (!geoData || !statsSelection) {
-            setStatsResults([]);
-            return;
-        }
-        const stats = {};
-        const isRegion = statsType === 'region';
-        const targetProp = isRegion ? 'reg_name' : 'prov_name';
-        const filteredFeatures = geoData.features.filter(f => f.properties[targetProp] === statsSelection);
-        const totalCount = filteredFeatures.length;
-        let localVisitedCount = 0;
-
-        filteredFeatures.forEach(f => {
-            const id = getComuneId(f);
-            if (visitedRef.current[id]) localVisitedCount++;
+    // --- STATISTICHE PER REGIONE / PROVINCIA ---
+    const stats = useMemo(() => {
+        if (!geoData) return [];
+        const prop = statsType === 'region' ? 'reg_name' : 'prov_name';
+        const acc = {};
+        geoData.features.forEach(f => {
+            const k = f.properties[prop];
+            acc[k] = acc[k] || { name: k, total: 0, visited: 0 };
+            acc[k].total++;
+            if (visited[getComuneId(f)]) acc[k].visited++;
         });
+        let rows = Object.values(acc).map(r => ({ ...r, pct: (r.visited / r.total) * 100 }));
+        if (statsType === 'province') rows = rows.filter(r => r.visited > 0);
+        return rows.sort((a, b) => b.pct - a.pct || a.name.localeCompare(b.name));
+    }, [geoData, visited, statsType]);
 
-        setStatsResults({
-            selection: statsSelection,
-            total: totalCount,
-            visited: localVisitedCount,
-            percentage: totalCount > 0 ? ((localVisitedCount / totalCount) * 100).toFixed(1) : 0
+    // --- LA TUA ITALIA IN NUMERI (non dipende dalle date, quindi regge anche gli inserimenti in blocco) ---
+    const insights = useMemo(() => {
+        if (!geoData) return null;
+        const regs = new Set(), provs = new Set(), allProvs = new Set(), regCount = {};
+        let n = null, s = null, e = null, w = null;
+        geoData.features.forEach(f => {
+            const p = f.properties;
+            allProvs.add(p.prov_name);
+            regCount[p.reg_name] = regCount[p.reg_name] || [0, 0];
+            regCount[p.reg_name][1]++;
+            if (!visited[getComuneId(f)]) return;
+            regs.add(p.reg_name); provs.add(p.prov_name); regCount[p.reg_name][0]++;
+            const [lat, lng] = p.c;
+            if (!n || lat > n.properties.c[0]) n = f;
+            if (!s || lat < s.properties.c[0]) s = f;
+            if (!e || lng > e.properties.c[1]) e = f;
+            if (!w || lng < w.properties.c[1]) w = f;
         });
-    }, [statsSelection, statsType, geoData, visited]);
+        const best = Object.entries(regCount).filter(([, v]) => v[0] > 0).sort((a, b) => b[1][0] / b[1][1] - a[1][0] / a[1][1])[0];
+        return {
+            regions: regs.size, provinces: provs.size, totalProvinces: allProvs.size,
+            north: n, south: s, east: e, west: w,
+            span: n && s ? Math.round(km(n.properties.c, s.properties.c)) : 0,
+            best: best ? { name: best[0], pct: (best[1][0] / best[1][1]) * 100 } : null
+        };
+    }, [geoData, visited]);
 
-    // 6. GESTIONE MAPPA (Aggiornata per sola lettura)
-    const handleMapClick = (feature) => {
-        // Se sei ospite, puoi solo vedere info, non aggiungere
-        if (isReadOnly) {
-            const id = getComuneId(feature);
-            if (visitedRef.current[id]) {
-                setModal({ isOpen: true, type: 'INFO', feature: feature });
+    // --- CARTOLINA DA CONDIVIDERE ---
+    const makePostcard = async () => {
+        if (!geoData || !lines) return;
+        setPostcardBusy(true);
+        try {
+            const name = isReadOnly ? sharedUsername : userName;
+            const blob = await drawPostcard({ geoData, lines, visited, name, insights, total: totalComuni });
+            const file = new File([blob], 'tracce-cartolina.png', { type: 'image/png' });
+            if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                await navigator.share({ files: [file], title: 'La mia Italia su Tracce', text: `Ho visitato ${visitedCount} comuni italiani. Colora i tuoi su cosimode.github.io/mappa-italia` });
+            } else {
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob); a.download = 'tracce-cartolina.png'; a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+                notify({ kind: 'system', title: 'Cartolina pronta', desc: 'Ho scaricato l\'immagine: pubblicala dove vuoi.' }, 3500);
             }
-            return;
+        } catch (err) {
+            if (err?.name !== 'AbortError') notify({ kind: 'system', title: 'Cartolina non riuscita', desc: 'Riprova tra un attimo.' }, 3500);
+        } finally {
+            setPostcardBusy(false);
         }
-
-        // Comportamento standard
-        if (!sessionRef.current) {
-            setIsMobilePanelOpen(true);
-            return;
-        }
-        const id = getComuneId(feature);
-        const existingVisit = visitedRef.current[id];
-        setVisitDate(''); setUseDate(false);
-        if (existingVisit) setModal({ isOpen: true, type: 'INFO', feature: feature });
-        else setModal({ isOpen: true, type: 'ADD', feature: feature });
     };
+
+    // --- CLIC SULLA MAPPA ---
+    const handleMapClick = (feature) => {
+        const id = getComuneId(feature);
+        const existing = visitedRef.current[id];
+        if (readOnlyRef.current) {
+            if (existing) setModal({ isOpen: true, type: 'INFO', feature });
+            return;
+        }
+        if (!sessionRef.current) { setIsMobilePanelOpen(true); return; }
+        setVisitDate(''); setUseDate(false);
+        setModal({ isOpen: true, type: existing ? 'INFO' : 'ADD', feature });
+    };
+    const clickRef = useRef(handleMapClick);
+    clickRef.current = handleMapClick;
 
     const confirmAdd = async () => {
         const feature = modal.feature;
         const id = getComuneId(feature);
-        const name = feature.properties.name;
-        const userId = session.user.id;
         const color = colorRef.current;
-        const dateToSave = useDate ? visitDate : null;
-
-        setVisited(prev => ({ ...prev, [id]: { color: color, date: dateToSave } }));
+        const date = useDate ? visitDate : null;
+        setVisited(prev => ({ ...prev, [id]: { color, date } }));
         closeModal();
-
-        // Salva e poi aggiorna la classifica globale
-        await supabase
-            .from('visited_places')
-            .upsert([{ user_id: userId, comune_id: id, comune_name: name, color: color, visit_date: dateToSave }], { onConflict: 'user_id, comune_id' });
-
-        // Aggiorna classifica dopo un po' per dare tempo al DB
+        await supabase.from('visited_places').upsert(
+            [{ user_id: session.user.id, comune_id: id, comune_name: feature.properties.name, color, visit_date: date }],
+            { onConflict: 'user_id, comune_id' }
+        );
         setTimeout(fetchLeaderboard, 1000);
     };
 
     const confirmDelete = async () => {
-        const feature = modal.feature;
-        const id = getComuneId(feature);
-        const userId = session.user.id;
-
-        setVisited(prev => { const newState = { ...prev }; delete newState[id]; return newState; });
+        const id = getComuneId(modal.feature);
+        setVisited(prev => { const s = { ...prev }; delete s[id]; return s; });
         closeModal();
-
-        await supabase.from('visited_places').delete().eq('user_id', userId).eq('comune_id', id);
+        await supabase.from('visited_places').delete().eq('user_id', session.user.id).eq('comune_id', id);
         setTimeout(fetchLeaderboard, 1000);
     };
 
     const closeModal = () => setModal({ isOpen: false, type: null, feature: null });
-    const openStats = () => setStatsModal(true);
-    const closeStats = () => { setStatsModal(false); setStatsSelection(''); }
 
-    const getComuneId = (feature) => feature.properties.com_istat_code || feature.properties.pro_com_t || feature.properties.name;
-
-    useEffect(() => {
-        if (!geoData || searchText.length < 2) { setSearchResults([]); return; }
-        const results = geoData.features.filter(f => f.properties.name.toLowerCase().includes(searchText.toLowerCase()));
-        setSearchResults(results.slice(0, 5));
+    // --- RICERCA ---
+    const searchResults = useMemo(() => {
+        if (!geoData || searchText.length < 2) return [];
+        const q = searchText.toLowerCase();
+        return geoData.features.filter(f => f.properties.name.toLowerCase().includes(q)).slice(0, 6);
     }, [searchText, geoData]);
 
     const handleSelectComune = (feature) => {
-        const layer = L.geoJSON(feature);
-        setMapCenter(layer.getBounds().getCenter());
+        setMapCenter(L.geoJSON(feature).getBounds().getCenter());
         setHighlightedId(getComuneId(feature));
         setSearchText('');
-        setSearchResults([]);
         setIsMobilePanelOpen(false);
     };
 
-    const style = (feature) => {
+    // --- GESTORI MAPPA STABILI: lo stile viene calcolato una volta, poi si aggiorna solo ciò che cambia ---
+    const initialStyle = useCallback((feature) => {
         const id = getComuneId(feature);
-        const data = visited[id];
-        const isHighlighted = (id === highlightedId);
-        return {
-            fillColor: data ? data.color : '#ffffff',
-            weight: isHighlighted ? 3 : 0.3,
-            color: isHighlighted ? '#FFD700' : '#444',
-            opacity: 1,
-            fillOpacity: 1
-        };
-    };
+        return styleFor(visitedRef.current[id], id === highlightRef.current);
+    }, []);
 
-    const onEachFeature = (feature, layer) => {
-        if(window.innerWidth > 768) {
-            layer.bindTooltip(feature.properties.name, { permanent: false, direction: "center", className: 'my-tooltip' });
-        }
-        layer.on({
-            click: (e) => { L.DomEvent.stopPropagation(e); if (highlightedId) setHighlightedId(null); handleMapClick(feature); }
+    const onEachFeature = useCallback((feature, layer) => {
+        layersById.current.set(getComuneId(feature), layer);
+        if (window.innerWidth > 768) layer.bindTooltip(feature.properties.name, { sticky: true, direction: 'top', className: 'ink-tooltip', offset: [0, -8] });
+        layer.on('click', (e) => {
+            L.DomEvent.stopPropagation(e);
+            if (highlightRef.current) setHighlightedId(null);
+            clickRef.current(feature);
         });
+    }, []);
+
+    const shareMap = () => {
+        const url = `${window.location.origin}${window.location.pathname}?u=${session.user.id}&n=${encodeURIComponent(session.user.user_metadata.username || 'Utente')}`;
+        navigator.clipboard.writeText(url)
+            .then(() => notify({ kind: 'system', title: 'Link copiato', desc: 'Incollalo dove vuoi per mostrare la tua mappa.' }, 3000))
+            .catch(() => notify({ kind: 'system', title: 'Copia non riuscita', desc: url }, 6000));
     };
 
-    // Componente Classifica (RIUTILIZZABILE)
-    const LeaderboardContent = () => (
-        <>
-            <div className="leaderboard-header">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#eab308" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{marginRight:'8px'}}>
-                    <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"></path>
-                    <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"></path>
-                    <path d="M4 22h16"></path>
-                    <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"></path>
-                    <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"></path>
-                    <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"></path>
-                </svg>
-                Top Esploratori
-            </div>
-            <ul className="leaderboard-list">
-                {leaderboard.length > 0 ? leaderboard.map((user, index) => (
-                    <li
-                        key={index}
-                        className="leaderboard-item"
-                        title="Clicca per vedere la mappa"
-                        style={{cursor: 'pointer', transition: 'background 0.2s'}}
-                        // QUANDO CLICCHI, VAI ALLA SUA MAPPA
-                        onClick={() => {
-                            window.location.href = `${window.location.pathname}?u=${user.user_id}&n=${encodeURIComponent(user.username)}`;
-                        }}
-                        onMouseOver={(e) => e.currentTarget.style.background = '#f0f9ff'}
-                        onMouseOut={(e) => e.currentTarget.style.background = 'transparent'}
-                    >
-                        <div style={{display:'flex', alignItems:'center'}}>
-                            <span className={`rank-badge rank-${index + 1}`}>{index + 1}</span>
-                            <span style={{fontWeight:500, color: '#333'}}>{user.username}</span>
-                        </div>
-                        <span className="user-score">{user.score}</span>
+    const userName = session ? (session.user.user_metadata.username || session.user.email.split('@')[0]) : null;
+    const modalVisit = modal.feature ? visited[getComuneId(modal.feature)] : null;
+
+    // --- PEZZI DI INTERFACCIA ---
+    const renderLeaderboard = () => (
+        <div className="board">
+            <div className="section-head"><span>Classifica</span><span className="mono">comuni</span></div>
+            <ol className="board-list">
+                {leaderboard.length > 0 ? leaderboard.map((u, i) => (
+                    <li key={u.user_id || i}>
+                        <a href={`${window.location.pathname}?u=${u.user_id}&n=${encodeURIComponent(u.username)}`} title={`Guarda la mappa di ${u.username}`}>
+                            <span className="rank">{i + 1}</span>
+                            <span className="who">{u.username}</span>
+                            <span className="score">{fmt(u.score)}</span>
+                        </a>
                     </li>
-                )) : (
-                    <li style={{color:'#999', fontSize:'0.8rem'}}>Nessun dato ancora...</li>
-                )}
-            </ul>
-            <div style={{fontSize:'0.7rem', color:'#999', marginTop:'10px', textAlign:'center', fontStyle:'italic'}}>
-                Clicca su un utente per vedere la sua mappa! 🗺️
+                )) : <li className="empty">Ancora nessun esploratore.</li>}
+            </ol>
+            <p className="hint">Tocca un nome per vedere la sua mappa.</p>
+        </div>
+    );
+
+    const renderAchievements = () => (
+        <>
+            <div className="sheet-title">
+                <h2>Passaporto</h2>
+                <span className="mono">{unlockedAchievements.length} / {ACHIEVEMENTS_LIST.length} timbri</span>
+            </div>
+            <div className="stamps">
+                {ACHIEVEMENTS_LIST.map((a, i) => {
+                    const on = unlockedAchievements.includes(a.id);
+                    return (
+                        <div key={a.id} className={`stamp ${on ? 'on' : ''}`} style={{ '--r': `${((i * 37) % 13) - 6}deg` }}>
+                            <div className="stamp-ring">{a.icon}</div>
+                            <h4>{a.title}</h4>
+                            {!on && <span className="mono">Da sbloccare</span>}
+                            <p>{a.desc}</p>
+                        </div>
+                    );
+                })}
             </div>
         </>
     );
 
-    const AchievementsContent = () => {
-        // Calcoliamo la percentuale sbloccata
-        const percent = Math.round((unlockedAchievements.length / ACHIEVEMENTS_LIST.length) * 100);
-
-        return (
-            <div style={{textAlign: 'left'}}>
-                <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:'15px'}}>
-                    <h3 style={{margin:0}}>I Tuoi Obiettivi</h3>
-                    <span style={{fontSize:'0.8rem', fontWeight:600, color:'#3b82f6'}}>{percent}% Completato</span>
-                </div>
-
-                {/* Progress Bar Obiettivi */}
-                <div className="progress-track" style={{marginBottom:'20px', height:'6px'}}>
-                    <div className="progress-fill" style={{ width: `${percent}%`, backgroundColor: '#3b82f6' }}/>
-                </div>
-
-                <div className="achievements-grid">
-                    {ACHIEVEMENTS_LIST.map(ach => {
-                        const isUnlocked = unlockedAchievements.includes(ach.id);
-                        return (
-                            <div key={ach.id} className={`achievement-card ${isUnlocked ? 'unlocked' : 'locked'}`}>
-                                <div className="ach-icon-container">
-                                    {isUnlocked ? ach.icon : (
-                                        // Lucchetto Grande al posto dell'icona se vuoi,
-                                        // oppure icona grigia + lucchetto piccolo a destra (scelto questo sotto)
-                                        <div style={{filter: 'grayscale(100%) opacity(0.5)'}}>{ach.icon}</div>
-                                    )}
-                                </div>
-                                <div className="ach-info">
-                                    <h4>{ach.title}</h4>
-                                    <p>{ach.desc}</p>
-                                </div>
-                                {!isUnlocked && (
-                                    <div className="lock-icon">
-                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-                                    </div>
-                                )}
-                            </div>
-                        )
-                    })}
-                </div>
-            </div>
-        );
-    };
-
     return (
-        <div style={{ height: "100vh", width: "100vw", position: 'relative', overflow: 'hidden' }}>
-
-            {/* --- LEADERBOARD DESKTOP (Fissa a destra) --- */}
-            <div className="leaderboard-panel">
-                <LeaderboardContent />
-            </div>
-
-            {/* SIDEBAR / BOTTOM SHEET */}
-            <div className={`control-panel ${isMobilePanelOpen ? 'open' : ''}`}>
-                <div className="panel-header" onClick={() => setIsMobilePanelOpen(!isMobilePanelOpen)}>
-                    <div>
-                        <h1>Tracce</h1>
-                        <p className="subtitle" style={{marginBottom:0}}>
-                            <span className="desktop-text">Colora i luoghi che hai visitato</span>
-                            <span className="mobile-text">
-                                {isMobilePanelOpen ? 'Chiudi menu' : 'Tocca per aprire'}
-                            </span>
-                        </p>
-                    </div>
-                    <div className="menu-icon-container">
-                        {isMobilePanelOpen ? (
-                            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#333" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                        ) : (
-                            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#333" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
-                        )}
-                    </div>
-                </div>
-
-                <div className="panel-content">
-
-                    {/* 1. HEADER "DI CHI È LA MAPPA" (Visibile SOLO se sei sul link condiviso) */}
-                    {isReadOnly && (
-                        <div className="user-header-row" style={{background: '#f0f9ff', padding: '10px', borderRadius: '10px', border: '1px solid #bae6fd', marginBottom: '20px'}}>
-                            <div>
-                                <span style={{fontSize: '0.7rem', color:'#0ea5e9', display:'block', fontWeight:700, letterSpacing:'0.5px'}}>L'ITALIA DI:</span>
-                                <b style={{fontSize:'1.1rem', color:'#0284c7'}}>{sharedUsername}</b>
-                            </div>
-                            <button onClick={() => window.location.href = window.location.origin + window.location.pathname} className="btn-cancel" style={{fontSize:'0.8rem', padding:'6px 12px', background:'white', border:'1px solid #bae6fd', color:'#0284c7'}}>
-                                Crea la tua
-                            </button>
-                        </div>
-                    )}
-
-                    {/* HEADER UTENTE PROPRIETARIO (Se sei loggato) */}
-                    {session && !isReadOnly && (
-                        <div className="user-header-row">
-                            <span className="welcome-text">
-                                Ciao <b>{session.user.user_metadata.username || session.user.email.split('@')[0]}</b>
-                            </span>
-                            <div style={{display:'flex', gap:'5px'}}>
-                                <button onClick={handleLogout} className="btn-cancel logout-btn">Esci</button>
-                                <button onClick={handleDeleteAccount} className="btn-delete logout-btn" title="Elimina Account" style={{background:'#fee2e2', color:'#ef4444', display:'flex', alignItems:'center', justifyContent:'center'}}>
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-                                </button>
-                            </div>
-                        </div>
-                    )}
-
-                    {/* 2. PERCENTUALE COMPLETAMENTO (Visibile a TUTTI) */}
-                    <div className="control-group" style={{marginTop: (session || isReadOnly) ? '0' : '10px'}}>
-                        <div className="progress-label">
-                            <span>Completamento</span>
-                            <span>{progressPercentage}%</span>
-                        </div>
-                        <div className="progress-track">
-                            <div className="progress-fill" style={{ width: `${progressPercentage}%`, backgroundColor: '#28a745' }}/>
-                        </div>
-                        <p style={{fontSize: '0.75rem', color: '#999', marginTop: '5px'}}>
-                            {visitedCount} su {totalComuni} comuni
-                        </p>
-                    </div>
-
-                    {/* FORM DI ACCESSO (Nascosto per gli ospiti) */}
-                    {!session && !isReadOnly && (
-                        <div className="auth-section" style={{marginBottom: '20px'}}>
-                            <div style={{display: 'flex', borderBottom: '1px solid #ddd', marginBottom: '15px'}}>
-                                <div onClick={() => { setIsLoginMode(true); setAuthMessage(null); }} style={{flex:1, padding:'10px', textAlign:'center', cursor:'pointer', fontWeight:600, borderBottom: isLoginMode ? '2px solid #333' : 'none', color: isLoginMode ? '#333' : '#999'}}>Accedi</div>
-                                <div onClick={() => { setIsLoginMode(false); setAuthMessage(null); }} style={{flex:1, padding:'10px', textAlign:'center', cursor:'pointer', fontWeight:600, borderBottom: !isLoginMode ? '2px solid #333' : 'none', color: !isLoginMode ? '#333' : '#999'}}>Registrati</div>
-                            </div>
-                            <form onSubmit={handleAuth}>
-                                {!isLoginMode && ( <input className="search-input" type="text" placeholder="Scegli un Nome Utente" value={username} onChange={e=>setUsername(e.target.value)} required style={{marginBottom:'10px'}}/> )}
-                                <input className="search-input" type="email" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} required style={{marginBottom:'5px'}}/>
-                                <input className="search-input" type="password" placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} required style={{marginBottom:'10px'}}/>
-                                {!isLoginMode && ( <p style={{fontSize:'0.65rem', color:'#666', marginBottom:'10px', lineHeight:'1.2'}}>* La password deve avere almeno 8 caratteri, una lettera e un numero.</p> )}
-                                <button type="submit" disabled={loading} className="btn-confirm" style={{width:'100%', background:'#333'}}>{loading ? 'Attendere...' : (isLoginMode ? 'Entra' : 'Crea Account')}</button>
-                            </form>
-                            {authMessage && ( <div style={{fontSize:'0.8rem', marginTop:'10px', padding: '8px', borderRadius: '6px', backgroundColor: authError ? '#fee2e2' : '#dcfce7', color: authError ? '#991b1b' : '#166534', border: `1px solid ${authError ? '#fecaca' : '#bbf7d0'}`}}>{authMessage}</div> )}
-                        </div>
-                    )}
-
-                    {/* RICERCA (Utile anche per gli ospiti per vedere se hai visitato un posto) */}
-                    <div className="control-group">
-                        <label>Cerca</label>
-                        <input className="search-input" type="text" placeholder="Digita comune..." value={searchText} onChange={e=>setSearchText(e.target.value)}/>
-
-                        {/* GPS (Nascosto per gli ospiti) */}
-                        {!isReadOnly && (
-                            <button onClick={handleGPS} className="gps-btn" disabled={loading} style={{marginTop:'10px'}}>
-                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="22" y1="12" x2="18" y2="12"></line><line x1="6" y1="12" x2="2" y2="12"></line><line x1="12" y1="6" x2="12" y2="2"></line><line x1="12" y1="22" x2="12" y2="18"></line></svg>
-                                {loading ? 'Cerco posizione...' : 'Colora dove sono ora'}
-                            </button>
-                        )}
-
-                        {searchResults.length > 0 && (
-                            <ul className="search-results">
-                                {searchResults.map((f, i) => (
-                                    <li key={i} className="search-result-item" onClick={()=>handleSelectComune(f)}>{f.properties.name}</li>
-                                ))}
-                            </ul>
-                        )}
-                    </div>
-
-                    {/* COLORI (Nascosti per gli ospiti) */}
-                    {!isReadOnly && (
-                        <div className="control-group">
-                            <label>Colore Pennarello</label>
-                            <div className="color-options">
-                                {PALETTE.map((p) => (
-                                    <div key={p.color} className={`color-circle ${selectedColor===p.color?'selected':''}`} style={{ backgroundColor: p.color }} onClick={() => setSelectedColor(p.color)}/>
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    <div className="stats" style={{borderTop:'none', paddingTop:0}}>
-                        {/* Bottoni di gestione (Nascosti per gli ospiti) */}
-                        {session && !isReadOnly && (
-                            <>
-                                <button onClick={openStats} className="stats-button primary-btn">
-                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line><path d="M10 6h4"></path><path d="M10 18h4"></path></svg>
-                                    Vedi Statistiche
-                                </button>
-                                <button onClick={() => setAchievementsModal(true)} className="stats-button" style={{backgroundColor: '#fff', color:'#333', border:'1px solid #ddd'}}>
-                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>
-                                    I miei Obiettivi
-                                </button>
-                                <button onClick={() => setLeaderboardModal(true)} className="mobile-leaderboard-btn">
-                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"></path><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"></path><path d="M4 22h16"></path><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"></path><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"></path><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"></path></svg>
-                                    Classifica Top 5
-                                </button>
-                                <button onClick={() => {
-                                    const url = `${window.location.origin}${window.location.pathname}?u=${session.user.id}&n=${encodeURIComponent(session.user.user_metadata.username || 'Utente')}`;
-                                    navigator.clipboard.writeText(url);
-                                    setNotification({
-                                        type: 'system',
-                                        title: 'Link Copiato',
-                                        desc: 'Indirizzo salvato negli appunti.',
-                                        icon: <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                                    });
-                                    setTimeout(() => setNotification(null), 3000);
-                                }} className="stats-button" style={{backgroundColor: '#8b5cf6', color: 'white'}}>
-                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>
-                                    Condividi Mappa
-                                </button>
-                            </>
-                        )}
-
-                        {/* 3. OFFRIMI UN CAFFÈ (VISIBILE A TUTTI, anche agli ospiti!) */}
-                        <a href="https://ko-fi.com/depas" target="_blank" rel="noopener noreferrer" className="coffee-btn">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8h1a4 4 0 0 1 0 8h-1"></path><path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"></path><line x1="6" y1="1" x2="6" y2="4"></line><line x1="10" y1="1" x2="10" y2="4"></line><line x1="14" y1="1" x2="14" y2="4"></line></svg>
-                            Sostienimi
-                        </a>
-
-                        {/* FOOTER MIGLIORATO E ALLINEATO */}
-                        <div className="app-footer" style={{marginTop: '20px', borderTop: '1px solid #eee', paddingTop: '15px', textAlign: 'center'}}>
-                            <p style={{margin: '0 0 5px 0', fontSize: '0.75rem', color: '#666'}}>
-                                <b>Tracce</b> v1.0 • Sviluppato da <b>CoDe</b>
-                            </p>
-                            <p style={{margin: '0 0 10px 0', fontSize: '0.65rem', color: '#999'}}>
-                                Icone by <a href="https://www.flaticon.com/" target="_blank" rel="noreferrer" style={{color:'#999'}}>Flaticon</a> • Mappa by OpenPolis
-                            </p>
-
-                            {/* MENU LINK: Uso Flexbox con gap per allineamento perfetto */}
-                            <div style={{
-                                display: 'flex',
-                                justifyContent: 'center',
-                                alignItems: 'center',
-                                flexWrap: 'wrap',       /* Permette di andare a capo */
-                                gap: '15px',            /* Spazio tra gli elementi */
-                                rowGap: '5px',          /* Spazio tra le righe se va a capo */
-                                fontSize: '0.75rem'
-                            }}>
-                                <a href="https://github.com/cosimode" target="_blank" rel="noreferrer" style={{color:'#3b82f6', textDecoration:'none', fontWeight: 500}}>GitHub</a>
-
-                                <span onClick={() => setInfoModal(true)} style={{color:'#3b82f6', cursor:'pointer', fontWeight: 600}}>
-                                    Cosa vale come visita?
-                                </span>
-
-                                <span style={{color:'#999', cursor:'help', borderBottom: '1px dotted #999'}} title="I dati sono salvati in modo sicuro e anonimo.">
-                                    Privacy
-                                </span>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            {/* CONTENITORE MAPPA */}
-            <div style={{ height: "100%", width: "100%", position: 'relative', zIndex: 1 }}>
-                <MapContainer center={[42.0, 12.5]} zoom={6} style={{ height: "100%", width: "100%", backgroundColor: '#eef2f3' }} minZoom={5} zoomControl={false}>
+        <div className="app">
+            {/* MAPPA */}
+            <div className="map-wrap">
+                <MapContainer center={[42.0, 12.5]} zoom={6} minZoom={5} zoomControl={false} preferCanvas={true} style={{ height: '100%', width: '100%' }} attributionControl={false}>
                     <MapUtilities centerTo={mapCenter} />
-                    <TileLayer attribution='' url="" />
-                    {geoData && <GeoJSON key={highlightedId || 'initial'} data={geoData} style={style} onEachFeature={onEachFeature} />}
+                    {geoData && <GeoJSON data={geoData} style={initialStyle} onEachFeature={onEachFeature} />}
+                    {lines && <GeoJSON data={lines.regions} interactive={false} style={{ color: '#1b1b19', weight: 1.4, opacity: 0.85 }} />}
+                    {lines && <GeoJSON data={lines.coast} interactive={false} style={{ color: '#1b1b19', weight: 1.2, opacity: 0.9 }} />}
                 </MapContainer>
             </div>
 
-            {/* MODALE POPUP AGGIUNTA */}
-            {modal.isOpen && modal.feature && (
-                <div className="modal-overlay" onClick={(e) => { if(e.target.className === 'modal-overlay') closeModal() }}>
-                    <div className="modal-content">
-                        <h2 style={{marginTop: 0}}>{modal.feature.properties.name}</h2>
-                        <div style={{fontSize:'0.9rem', color:'#666', marginBottom:'15px'}}>{modal.feature.properties.prov_name} ({modal.feature.properties.reg_name})</div>
-                        {modal.type === 'ADD' ? (
-                            <>
-                                <p style={{marginBottom:'20px'}}>Vuoi colorare questo luogo?</p>
-                                <div style={{marginBottom:'20px'}}>
-                                    <label style={{display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', marginBottom: '10px'}}><input type="checkbox" checked={useDate} onChange={e => setUseDate(e.target.checked)} style={{marginRight: '10px'}}/>Aggiungi Data</label>
-                                    {useDate && (<input type="date" className="search-input" value={visitDate} onChange={e => setVisitDate(e.target.value)} style={{textAlign: 'center'}}/>)}
-                                </div>
-                                <div className="modal-actions">
-                                    <button className="btn-cancel" onClick={closeModal}>Annulla</button>
-                                    <button className="btn-confirm" onClick={confirmAdd} style={{backgroundColor: selectedColor}}>Salva</button>
-                                </div>
-                            </>
-                        ) : (
-                            <>
-                                <div style={{margin: '10px 0', padding: '15px', background: '#f8f9fa', borderRadius: '12px', border:'1px solid #eee'}}>
-                                    <div style={{display:'flex', alignItems:'center', gap:'10px', justifyContent:'center'}}>
-                                        <div style={{width:'20px', height:'20px', borderRadius:'50%', background: visited[getComuneId(modal.feature)]?.color}}></div>
-                                        <span style={{fontWeight:600}}>Visitato</span>
-                                    </div>
-                                    {visited[getComuneId(modal.feature)]?.date && (
-                                        <div style={{marginTop:'12px', fontSize:'0.9rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', color: '#555'}}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#666" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>{visited[getComuneId(modal.feature)].date}</div>
-                                    )}
-                                </div>
-                                <div className="modal-actions">
-                                    <button className="btn-cancel" onClick={closeModal}>Chiudi</button>
-                                    <button className="btn-delete" onClick={confirmDelete}>Rimuovi</button>
-                                </div>
-                            </>
-                        )}
-                    </div>
+            {!geoData && (
+                <div className="loader">
+                    <div className="loader-word">Tracce</div>
+                    <p className="mono">{mapError ? 'Non riesco a scaricare i confini. Ricarica la pagina.' : `Disegno ${fmt(7896)} comuni…`}</p>
+                    {!mapError && <div className="loader-bar"><i /></div>}
                 </div>
             )}
 
-            {/* MODALE STATISTICHE */}
-            {statsModal && (
-                <div className="modal-overlay" onClick={(e) => { if(e.target.className === 'modal-overlay') closeStats() }}>
-                    <div className="modal-content" style={{maxWidth: '500px'}}>
-                        <h3>Statistiche 🇮🇹</h3>
-                        <div className="control-group" style={{display: 'flex', gap: '10px', flexDirection:'column'}}>
-                            <select value={statsType} onChange={(e) => {setStatsType(e.target.value); setStatsSelection('');}} className="search-input"><option value="region">Per Regione</option><option value="province">Per Provincia</option></select>
-                            <select value={statsSelection} onChange={(e) => setStatsSelection(e.target.value)} className="search-input"><option value="">Seleziona zona...</option>{statsType === 'region' ? regions.map(r => <option key={r} value={r}>{r}</option>) : provinces.map(p => <option key={p} value={p}>{p}</option>)}</select>
-                        </div>
-                        {statsSelection && statsResults.total > 0 && (
-                            <div style={{marginTop: '20px', padding: '15px', border: '1px solid #eee', borderRadius: '10px', background: '#f9f9f9'}}>
-                                <h4 style={{margin:'0 0 10px 0'}}>{statsSelection}</h4>
-                                <div className="progress-track" style={{marginBottom:'10px'}}><div className="progress-fill" style={{ width: `${statsResults.percentage}%`, backgroundColor: '#3b82f6' }}/></div>
-                                <div>{statsResults.visited} / {statsResults.total} Comuni ({statsResults.percentage}%)</div>
-                            </div>
-                        )}
-                        <div className="modal-actions"><button className="btn-confirm" onClick={closeStats} style={{backgroundColor: '#333'}}>Chiudi</button></div>
-                    </div>
-                </div>
-            )}
+            {/* CLASSIFICA (desktop) */}
+            <aside className="board-panel">{renderLeaderboard()}</aside>
 
-            {/* MODALE CLASSIFICA (SOLO MOBILE) */}
-            {leaderboardModal && (
-                <div className="modal-overlay" onClick={(e) => { if(e.target.className === 'modal-overlay') setLeaderboardModal(false) }}>
-                    <div className="modal-content" style={{maxWidth: '400px'}}>
-                        <LeaderboardContent />
-                        <div className="modal-actions">
-                            <button className="btn-cancel" onClick={() => setLeaderboardModal(false)}>Chiudi</button>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* MODALE OBIETTIVI */}
-            {achievementsModal && (
-                <div className="modal-overlay" onClick={(e) => { if(e.target.className === 'modal-overlay') setAchievementsModal(false) }}>
-                    <div className="modal-content" style={{maxWidth: '450px'}}>
-                        <AchievementsContent />
-                        <div className="modal-actions">
-                            <button className="btn-confirm" onClick={() => setAchievementsModal(false)} style={{backgroundColor: '#333'}}>Chiudi</button>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* NOTIFICA TOAST (GENERALE) */}
-            {notification && (
-                <div className="achievement-toast">
-                    <div className="toast-icon">
-                        {notification.icon}
-                    </div>
-                    <div className="toast-content">
-                        {/* Se è una notifica di sistema (tipo il link) usa il suo titolo,
-                            altrimenti (se è un obiettivo) scrive "Obiettivo Sbloccato!" */}
-                        <h4>{notification.type === 'system' ? notification.title : 'Obiettivo Sbloccato!'}</h4>
-
-                        {/* Se è sistema mostra la descrizione, se è un obiettivo mostra il nome del badge */}
-                        <p>{notification.desc || notification.title}</p>
-                    </div>
-                </div>
-            )}
-
-            {/* MODALE REGOLE "VISITATO" (Testo Originale + Scroll) */}
-            {infoModal && (
-                <div className="modal-overlay" onClick={(e) => { if(e.target.className === 'modal-overlay') setInfoModal(false) }}>
-                    {/* AGGIUNTO: maxHeight e overflowY per lo scorrimento */}
-                    <div className="modal-content" style={{maxWidth: '450px', textAlign:'left', maxHeight: '80vh', overflowY: 'auto'}}>
-
-                        <div style={{display:'flex', alignItems:'center', gap:'10px', marginBottom:'15px'}}>
-                            <div style={{background:'#e0f2fe', padding:'8px', borderRadius:'50%', color:'#0284c7', flexShrink:0}}>
-                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
-                            </div>
-                            <h3 style={{margin:0}}>Definizione di "Visita"</h3>
-                        </div>
-
-                        <p style={{fontSize:'0.9rem', color:'#444', lineHeight:'1.5'}}>
-                            Per rendere la tua mappa veritiera, seguiamo le linee guida internazionali dei viaggiatori (ispirate a <a href="https://nomadmania.com/minimal-visit/" target="_blank" rel="noreferrer" style={{color:'#3b82f6'}}>NomadMania</a>).
+            {/* DIARIO */}
+            <section className={`diary ${isMobilePanelOpen ? 'open' : ''}`}>
+                <header className="diary-head" onClick={() => setIsMobilePanelOpen(!isMobilePanelOpen)}>
+                    <div>
+                        <h1>Tracce</h1>
+                        <p className="tagline">
+                            <span className="desk">{isReadOnly ? `L'Italia di ${sharedUsername}` : "L'Italia che hai attraversato"}</span>
+                            <span className="mob">{isMobilePanelOpen ? 'Chiudi' : `${fmt(visitedCount)} comuni · tocca per aprire`}</span>
                         </p>
+                    </div>
+                    <span className={`chev ${isMobilePanelOpen ? 'up' : ''}`} aria-hidden="true" />
+                </header>
 
-                        <div style={{background:'#f8fafc', padding:'15px', borderRadius:'10px', border:'1px solid #e2e8f0', margin:'15px 0'}}>
-                            <h4 style={{margin:'0 0 10px 0', fontSize:'0.95rem', color:'#1e293b'}}>✅ Conta come visita se:</h4>
-                            <ul style={{margin:0, paddingLeft:'20px', fontSize:'0.85rem', color:'#334155', display:'flex', flexDirection:'column', gap:'8px'}}>
-                                <li>Hai <strong>toccato terra</strong> e fatto qualcosa di significativo (non basta fermarsi al semaforo!).</li>
-                                <li>Hai interagito con il luogo (es. preso un caffè al bar, visitato la piazza principale, fatto una passeggiata).</li>
-                                <li>Hai visitato un museo, un monumento o un negozio locale.</li>
+                <div className="diary-body">
+                    {isReadOnly && (
+                        <div className="shared">
+                            <span className="mono">Stai guardando la mappa di</span>
+                            <b>{sharedUsername}</b>
+                            <a className="btn small" href={window.location.pathname}>Crea la tua</a>
+                        </div>
+                    )}
+
+                    {/* CONTATORE */}
+                    <div className="counter">
+                        <div className="count">{fmt(visitedCount)}<span>/ {fmt(totalComuni)}</span></div>
+                        <div className="bar"><i style={{ width: `${Math.max(progress, visitedCount ? 0.6 : 0)}%`, background: selectedColor }} /></div>
+                        <p className="mono">{progress.toFixed(2).replace('.', ',')}% d'Italia colorata</p>
+                    </div>
+
+                    {session && !isReadOnly && (
+                        <div className="me">
+                            <span>Ciao <b>{userName}</b></span>
+                            <span className="me-actions">
+                                <button className="link" onClick={handleLogout}>Esci</button>
+                                <button className="link danger" onClick={handleDeleteAccount}>Elimina account</button>
+                            </span>
+                        </div>
+                    )}
+
+                    {/* ACCESSO */}
+                    {!session && !isReadOnly && (
+                        <div className="auth">
+                            <div className="tabs">
+                                <button className={isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(true); setAuthMessage(null); }}>Accedi</button>
+                                <button className={!isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(false); setAuthMessage(null); }}>Registrati</button>
+                            </div>
+                            <form onSubmit={handleAuth}>
+                                {!isLoginMode && <input className="field" type="text" placeholder="Nome utente" value={username} onChange={e => setUsername(e.target.value)} required />}
+                                <input className="field" type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email" />
+                                <input className="field" type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete={isLoginMode ? 'current-password' : 'new-password'} />
+                                {!isLoginMode && <p className="note">Almeno 8 caratteri, con una lettera e un numero.</p>}
+                                <button type="submit" disabled={loading} className="btn solid wide">{loading ? 'Un attimo…' : (isLoginMode ? 'Entra' : 'Crea account')}</button>
+                            </form>
+                            {authMessage && <div className={`msg ${authError ? 'bad' : 'ok'}`}>{authMessage}</div>}
+                        </div>
+                    )}
+
+                    {/* RICERCA */}
+                    <div className="group">
+                        <label className="mono" htmlFor="cerca">Cerca un comune</label>
+                        <input id="cerca" className="field" type="search" placeholder="Es. Monteparano" value={searchText} onChange={e => setSearchText(e.target.value)} />
+                        {searchResults.length > 0 && (
+                            <ul className="results">
+                                {searchResults.map(f => (
+                                    <li key={getComuneId(f)}><button onClick={() => handleSelectComune(f)}>{f.properties.name}<span>{f.properties.prov_name}</span></button></li>
+                                ))}
                             </ul>
-                        </div>
+                        )}
+                        {!isReadOnly && (
+                            <button onClick={handleGPS} className="btn wide" disabled={loading || !geoData}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" fill="currentColor" /><path d="M12 1v3M12 20v3M1 12h3M20 12h3" /></svg>
+                                {loading ? 'Cerco dove sei…' : 'Colora dove sono ora'}
+                            </button>
+                        )}
+                    </div>
 
-                        <div style={{background:'#fef2f2', padding:'15px', borderRadius:'10px', border:'1px solid #fecaca'}}>
-                            <h4 style={{margin:'0 0 10px 0', fontSize:'0.95rem', color:'#991b1b'}}>❌ NON conta se:</h4>
-                            <ul style={{margin:0, paddingLeft:'20px', fontSize:'0.85rem', color:'#7f1d1d', display:'flex', flexDirection:'column', gap:'8px'}}>
-                                <li>Sei solo passato in auto/treno/bus senza scendere.</li>
-                                <li>Sei passato in autostrada o tangenziale.</li>
-                                <li>Hai fatto solo scalo in aeroporto senza uscire.</li>
-                            </ul>
+                    {/* EVIDENZIATORI */}
+                    {!isReadOnly && (
+                        <div className="group">
+                            <label className="mono">Evidenziatore</label>
+                            <div className="markers">
+                                {PALETTE.map(p => (
+                                    <button key={p.color} className={`marker ${selectedColor === p.color ? 'on' : ''}`} style={{ '--c': p.color }} onClick={() => setSelectedColor(p.color)} aria-label={p.name} title={p.name} />
+                                ))}
+                            </div>
                         </div>
+                    )}
 
-                        <div className="modal-actions">
-                            <button className="btn-confirm" onClick={() => setInfoModal(false)} style={{backgroundColor: '#333', width:'100%'}}>Ho capito, sarò onesto!</button>
+                    {/* AZIONI */}
+                    {session && !isReadOnly && (
+                        <div className="actions">
+                            <button onClick={() => setStatsModal(true)} className="btn solid">Statistiche</button>
+                            <button onClick={() => setAchievementsModal(true)} className="btn">Passaporto · {unlockedAchievements.length}</button>
+                            <button onClick={makePostcard} className="btn" disabled={postcardBusy || !visitedCount}>{postcardBusy ? 'Disegno…' : 'Crea la cartolina'}</button>
+                            <button onClick={shareMap} className="btn">Copia il link</button>
+                            <button onClick={() => setLeaderboardModal(true)} className="btn mob-only wide2">Classifica</button>
                         </div>
+                    )}
+
+                    <footer className="foot">
+                        <a href="https://ko-fi.com/depas" target="_blank" rel="noopener noreferrer" className="btn ghost wide">Offrimi un caffè</a>
+                        <p>
+                            <button className="link" onClick={() => setInfoModal(true)}>Cosa vale come visita?</button>
+                            <a href="https://github.com/cosimode" target="_blank" rel="noreferrer">GitHub</a>
+                        </p>
+                        <p className="mono">Tracce · di Cosimo De Pasquale · confini © ISTAT, elaborazione Openpolis (CC BY 4.0)</p>
+                    </footer>
+                </div>
+            </section>
+
+            {/* COMUNE: AGGIUNGI O DETTAGLIO */}
+            {modal.isOpen && modal.feature && (
+                <Overlay onClose={closeModal}>
+                    <p className="mono">{modal.feature.properties.prov_name} · {modal.feature.properties.reg_name}</p>
+                    <h2 className="place">{modal.feature.properties.name}</h2>
+                    {modal.type === 'ADD' ? (
+                        <>
+                            <label className="check"><input type="checkbox" checked={useDate} onChange={e => setUseDate(e.target.checked)} /> Aggiungi la data della visita</label>
+                            {useDate && <input type="date" className="field" value={visitDate} onChange={e => setVisitDate(e.target.value)} />}
+                            <div className="sheet-actions">
+                                <button className="btn" onClick={closeModal}>Annulla</button>
+                                <button className="btn solid" onClick={confirmAdd}><i className="dot" style={{ background: selectedColor }} />Colora</button>
+                            </div>
+                        </>
+                    ) : (
+                        <>
+                            <div className="visit">
+                                <i className="dot big" style={{ background: showColor(modalVisit?.color) }} />
+                                <div>
+                                    <b>Visitato</b>
+                                    {modalVisit?.date && <span className="mono">{new Date(modalVisit.date + 'T12:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}</span>}
+                                </div>
+                            </div>
+                            <div className="sheet-actions">
+                                <button className="btn" onClick={closeModal}>Chiudi</button>
+                                {!isReadOnly && <button className="btn danger" onClick={confirmDelete}>Togli dalla mappa</button>}
+                            </div>
+                        </>
+                    )}
+                </Overlay>
+            )}
+
+            {/* STATISTICHE */}
+            {statsModal && (
+                <Overlay onClose={() => setStatsModal(false)} wide>
+                    <div className="sheet-title">
+                        <h2>Statistiche</h2>
+                        <div className="tabs small">
+                            <button className={statsType === 'region' ? 'on' : ''} onClick={() => setStatsType('region')}>Regioni</button>
+                            <button className={statsType === 'province' ? 'on' : ''} onClick={() => setStatsType('province')}>Province</button>
+                        </div>
+                    </div>
+                    {insights?.north && insights.best && (
+                        <div className="tiles">
+                            <div><b>{insights.regions}<small>/20</small></b><span>regioni toccate</span></div>
+                            <div><b>{insights.provinces}<small>/{insights.totalProvinces}</small></b><span>province toccate</span></div>
+                            <div><b>{fmt(insights.span)}<small> km</small></b><span>da {insights.north.properties.name} a {insights.south.properties.name}</span></div>
+                            <div><b>{insights.best.pct < 10 ? insights.best.pct.toFixed(1).replace('.', ',') : Math.round(insights.best.pct)}<small>%</small></b><span>{insights.best.name}, la regione che conosci meglio</span></div>
+                        </div>
+                    )}
+                    {insights?.north && insights.best && (
+                        <p className="mono extremes">Punti estremi · nord {insights.north.properties.name} · sud {insights.south.properties.name} · ovest {insights.west.properties.name} · est {insights.east.properties.name}</p>
+                    )}
+                    <ul className="rows">
+                        {stats.length === 0 && <li className="empty">Colora un comune per vedere le tue statistiche.</li>}
+                        {stats.map(r => (
+                            <li key={r.name}>
+                                <span className="r-name">{r.name}</span>
+                                <span className="r-bar"><i style={{ width: `${Math.max(r.pct, r.visited ? 1.5 : 0)}%` }} /></span>
+                                <span className="r-num">{r.visited}/{r.total}</span>
+                            </li>
+                        ))}
+                    </ul>
+                    <div className="sheet-actions"><button className="btn solid" onClick={() => setStatsModal(false)}>Chiudi</button></div>
+                </Overlay>
+            )}
+
+            {leaderboardModal && (
+                <Overlay onClose={() => setLeaderboardModal(false)}>
+                    {renderLeaderboard()}
+                    <div className="sheet-actions"><button className="btn" onClick={() => setLeaderboardModal(false)}>Chiudi</button></div>
+                </Overlay>
+            )}
+
+            {achievementsModal && (
+                <Overlay onClose={() => setAchievementsModal(false)} wide>
+                    {renderAchievements()}
+                    <div className="sheet-actions"><button className="btn solid" onClick={() => setAchievementsModal(false)}>Chiudi</button></div>
+                </Overlay>
+            )}
+
+            {infoModal && (
+                <Overlay onClose={() => setInfoModal(false)}>
+                    <h2 className="place small">Cosa vale come visita</h2>
+                    <p>Per tenere la mappa onesta seguiamo le regole dei grandi viaggiatori (ispirate a <a href="https://nomadmania.com/minimal-visit/" target="_blank" rel="noreferrer">NomadMania</a>).</p>
+                    <div className="rule yes">
+                        <b>Conta se</b>
+                        <ul><li>sei sceso e hai fatto qualcosa: un caffè al bar, un giro in piazza, una passeggiata;</li><li>hai visitato un museo, un monumento o un negozio del posto.</li></ul>
+                    </div>
+                    <div className="rule no">
+                        <b>Non conta se</b>
+                        <ul><li>ci sei solo passato in auto, treno o bus;</li><li>l'hai attraversato in autostrada o in tangenziale;</li><li>hai fatto scalo in aeroporto senza uscire.</li></ul>
+                    </div>
+                    <div className="sheet-actions"><button className="btn solid wide" onClick={() => setInfoModal(false)}>Ho capito, sarò onesto</button></div>
+                </Overlay>
+            )}
+
+            {notification && (
+                <div className={`toast ${notification.kind}`} role="status">
+                    {notification.kind === 'badge' && <div className="stamp-ring mini">{notification.icon}</div>}
+                    <div>
+                        <b>{notification.kind === 'badge' ? 'Nuovo timbro' : notification.title}</b>
+                        <p>{notification.kind === 'badge' ? notification.title : notification.desc}</p>
                     </div>
                 </div>
             )}
@@ -895,32 +712,92 @@ function App() {
 
 export default App;
 
-// --- FUNZIONI PER CALCOLO GEOMETRICO ---
-
+// --- GEOMETRIA: in quale comune cade un punto (ray casting) ---
 function isPointInFeature(lat, lng, feature) {
-    if (feature.geometry.type === 'Polygon') {
-        return isPointInPolygon(lat, lng, feature.geometry.coordinates[0]);
-    } else if (feature.geometry.type === 'MultiPolygon') {
-        // Controlla tutte le "isole" o parti del comune
-        for (let i = 0; i < feature.geometry.coordinates.length; i++) {
-            if (isPointInPolygon(lat, lng, feature.geometry.coordinates[i][0])) {
-                return true;
-            }
-        }
-    }
+    const g = feature.geometry;
+    if (g.type === 'Polygon') return isPointInPolygon(lat, lng, g.coordinates[0]);
+    if (g.type === 'MultiPolygon') return g.coordinates.some(p => isPointInPolygon(lat, lng, p[0]));
     return false;
 }
 
-// Algoritmo Ray-Casting per vedere se un punto è dentro un poligono
 function isPointInPolygon(x, y, poly) {
     let inside = false;
     for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-        let xi = poly[i][1], yi = poly[i][0];
-        let xj = poly[j][1], yj = poly[j][0];
-
-        let intersect = ((yi > y) !== (yj > y)) &&
-            (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
-        if (intersect) inside = !inside;
+        const xi = poly[i][1], yi = poly[i][0], xj = poly[j][1], yj = poly[j][0];
+        if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
     }
     return inside;
+}
+
+// Centro approssimato di un comune: media dei vertici dell'anello più grande
+function centroidOf(g) {
+    const rings = g.type === 'Polygon' ? [g.coordinates[0]] : g.coordinates.map(p => p[0]);
+    const ring = rings.reduce((a, b) => (b.length > a.length ? b : a));
+    let x = 0, y = 0;
+    ring.forEach(([lng, lat]) => { x += lng; y += lat; });
+    return [y / ring.length, x / ring.length];
+}
+
+// Distanza in km tra due punti [lat, lng]
+function km([la1, lo1], [la2, lo2]) {
+    const r = Math.PI / 180, dLa = (la2 - la1) * r, dLo = (lo2 - lo1) * r;
+    const h = Math.sin(dLa / 2) ** 2 + Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin(dLo / 2) ** 2;
+    return 2 * 6371 * Math.asin(Math.sqrt(h));
+}
+
+// Disegna la cartolina 1080x1350 (formato post/storia) su un canvas e la restituisce come PNG
+async function drawPostcard({ geoData, lines, visited, name, insights, total }) {
+    await Promise.all([document.fonts.load('400 120px Anton'), document.fonts.load('500 30px "JetBrains Mono"'), document.fonts.load('600 30px Inter')]);
+    const W = 1080, H = 1350, cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    const INK = '#1b1b19', PAPER = '#e8e5de';
+
+    ctx.fillStyle = PAPER; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(27,27,25,.07)'; ctx.lineWidth = 1;
+    for (let x = 0; x <= W; x += 60) { ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, H); ctx.stroke(); }
+    for (let y = 0; y <= H; y += 60) { ctx.beginPath(); ctx.moveTo(0, y + .5); ctx.lineTo(W, y + .5); ctx.stroke(); }
+
+    // Proiezione semplice: longitudine schiacciata dal coseno della latitudine media dell'Italia
+    const k = Math.cos(41.8 * Math.PI / 180), lon0 = 6.6, lon1 = 18.6, lat0 = 35.4, lat1 = 47.1;
+    const box = { x: 60, y: 250, w: 960, h: 860 };
+    const sc = Math.min(box.w / ((lon1 - lon0) * k), box.h / (lat1 - lat0));
+    const ox = box.x + (box.w - (lon1 - lon0) * k * sc) / 2, oy = box.y + (box.h - (lat1 - lat0) * sc) / 2;
+    const P = ([lng, lat]) => [ox + (lng - lon0) * k * sc, oy + (lat1 - lat) * sc];
+    const trace = (g) => {
+        const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+        polys.forEach(poly => poly.forEach(ring => ring.forEach((pt, i) => { const [x, y] = P(pt); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); })));
+    };
+    const traceLines = (g) => {
+        const ls = g.type === 'LineString' ? [g.coordinates] : g.coordinates;
+        ls.forEach(l => l.forEach((pt, i) => { const [x, y] = P(pt); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }));
+    };
+
+    ctx.beginPath(); geoData.features.forEach(f => trace(f.geometry));
+    ctx.fillStyle = '#f4f1ea'; ctx.fill('evenodd');
+    geoData.features.forEach(f => {
+        const v = visited[getComuneId(f)];
+        if (!v) return;
+        ctx.beginPath(); trace(f.geometry); ctx.fillStyle = showColor(v.color); ctx.fill('evenodd');
+    });
+    ctx.lineJoin = 'round';
+    ctx.beginPath(); traceLines(lines.regions); ctx.strokeStyle = INK; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.beginPath(); traceLines(lines.coast); ctx.lineWidth = 1.8; ctx.stroke();
+
+    // Testi
+    ctx.fillStyle = INK; ctx.textBaseline = 'alphabetic';
+    ctx.font = '400 150px Anton'; ctx.fillText('TRACCE', 60, 190);
+    ctx.font = '500 26px "JetBrains Mono"'; ctx.fillStyle = '#6e6b63';
+    ctx.textAlign = 'right'; ctx.fillText(name ? `L'Italia di ${name}` : "L'Italia che ho attraversato", W - 60, 186); ctx.textAlign = 'left';
+
+    const count = Object.keys(visited).length;
+    ctx.fillStyle = INK; ctx.fillRect(60, 1150, W - 120, 2);
+    ctx.font = '400 120px Anton'; ctx.fillText(count.toLocaleString('it-IT'), 60, 1290);
+    const cw = ctx.measureText(count.toLocaleString('it-IT')).width;
+    ctx.font = '600 30px Inter'; ctx.fillText('comuni visitati', 60 + cw + 24, 1230);
+    ctx.font = '500 24px "JetBrains Mono"'; ctx.fillStyle = '#6e6b63';
+    ctx.fillText(`su ${total.toLocaleString('it-IT')} · ${insights ? insights.regions : 0}/20 regioni`, 60 + cw + 24, 1268);
+    ctx.textAlign = 'right'; ctx.fillText('cosimode.github.io/mappa-italia', W - 60, 1310);
+
+    return new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error('toBlob'))), 'image/png'));
 }
