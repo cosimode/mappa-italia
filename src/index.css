@@ -1,9 +1,9 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
-    font: 15px/1.5 'Inter', system-ui, sans-serif;
-    color: #1b1b19;
-    background: #e8e5de;
+    font: 15.5px/1.5 'Archivo', 'Helvetica Neue', Arial, sans-serif;
+    color: #2b2620;
+    background: #efe9da;
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
     overflow: hidden;

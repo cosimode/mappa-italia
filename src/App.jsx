@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { supabase } from './supabaseClient';
-import { MapContainer, GeoJSON } from 'react-leaflet';
+import { MapContainer, GeoJSON, ScaleControl } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import * as topojson from 'topojson-client';
@@ -8,34 +8,37 @@ import { ACHIEVEMENTS_LIST, calculateAchievements } from './utils/achievements.j
 import MapUtilities from './components/MapUtilities';
 import './App.css';
 
-// Evidenziatori: i colori nuovi che si salvano da ora in poi
+// Matite: i colori della tavoletta, salvati nel database da ora in poi
 const PALETTE = [
-    { color: '#ff4f9a', name: 'Rosa' },
-    { color: '#ffd23f', name: 'Giallo' },
-    { color: '#3fd7a0', name: 'Menta' },
-    { color: '#3d63ff', name: 'Blu' },
-    { color: '#ff7a2f', name: 'Arancio' },
-    { color: '#9b6bff', name: 'Viola' },
-    { color: '#e2412f', name: 'Rosso' },
-    { color: '#1b1b19', name: 'Inchiostro' }
+    { color: '#b5562b', name: 'Terra di Siena' },
+    { color: '#5b7a3a', name: 'Verde bosco' },
+    { color: '#2f6f9a', name: 'Blu mare' },
+    { color: '#c9962e', name: 'Ocra' },
+    { color: '#a8322d', name: 'Carminio' },
+    { color: '#6b4f8a', name: 'Lavanda' },
+    { color: '#2c6e6a', name: 'Petrolio' },
+    { color: '#2b2620', name: 'China' }
 ];
 
-// I colori della vecchia grafica restano nel database: li mostriamo con la tinta nuova più vicina
+// Colori delle versioni precedenti: restano nel database, li mostriamo con la matita più vicina
 const OLD_COLORS = {
-    '#ff5733': '#ff7a2f', '#ffbd33': '#ffd23f', '#33ff57': '#3fd7a0', '#335bff': '#3d63ff',
-    '#8e33ff': '#9b6bff', '#ff33a8': '#ff4f9a', '#2ecc71': '#3fd7a0', '#34495e': '#1b1b19'
+    '#ff5733': '#b5562b', '#ffbd33': '#c9962e', '#33ff57': '#5b7a3a', '#335bff': '#2f6f9a',
+    '#8e33ff': '#6b4f8a', '#ff33a8': '#a8322d', '#2ecc71': '#2c6e6a', '#34495e': '#2b2620',
+    '#ff4f9a': '#a8322d', '#ffd23f': '#c9962e', '#3fd7a0': '#2c6e6a', '#3d63ff': '#2f6f9a',
+    '#ff7a2f': '#b5562b', '#9b6bff': '#6b4f8a', '#e2412f': '#a8322d', '#1b1b19': '#2b2620'
 };
 const showColor = (c) => (c && OLD_COLORS[c.toLowerCase()]) || c || PALETTE[0].color;
 
 const getComuneId = (feature) => feature.properties.com_istat_code || feature.properties.pro_com_t || feature.properties.name;
 const fmt = (n) => n.toLocaleString('it-IT');
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'];
 
 // Stili della mappa
-const BASE_STYLE = { fillColor: '#f4f1ea', fillOpacity: 1, color: '#1b1b19', opacity: 0.32, weight: 0.4 };
+const BASE_STYLE = { fillColor: '#fbf8f0', fillOpacity: 1, color: '#2b2620', opacity: 0.18, weight: 0.35 };
 const styleFor = (visit, highlighted) => ({
     ...BASE_STYLE,
-    ...(visit ? { fillColor: showColor(visit.color), fillOpacity: 0.92, opacity: 0.55, weight: 0.5 } : {}),
-    ...(highlighted ? { color: '#1b1b19', opacity: 1, weight: 2.5 } : {})
+    ...(visit ? { fillColor: showColor(visit.color), fillOpacity: 0.88, opacity: 0.35, weight: 0.4 } : {}),
+    ...(highlighted ? { color: '#2b2620', opacity: 1, weight: 2.2 } : {})
 });
 
 // Finestra modale: definita fuori da App così i campi al suo interno non perdono il focus
@@ -68,7 +71,6 @@ function App() {
 
     // --- CLASSIFICA E OBIETTIVI ---
     const [leaderboard, setLeaderboard] = useState([]);
-    const [leaderboardModal, setLeaderboardModal] = useState(false);
     const [achievementsModal, setAchievementsModal] = useState(false);
     const [unlockedAchievements, setUnlockedAchievements] = useState([]);
     const [notification, setNotification] = useState(null);
@@ -100,6 +102,11 @@ function App() {
     const [password, setPassword] = useState('');
     const [username, setUsername] = useState('');
     const [isLoginMode, setIsLoginMode] = useState(true);
+    const [isResetMode, setIsResetMode] = useState(false);     // "password dimenticata": chiede solo l'email
+    const [recovery, setRecovery] = useState(false);           // arrivati dal link dell'email: nuova password
+    const [newPassword, setNewPassword] = useState('');
+    const [newPassword2, setNewPassword2] = useState('');
+    const [recoveryMsg, setRecoveryMsg] = useState(null);
     const [loading, setLoading] = useState(false);
     const [authMessage, setAuthMessage] = useState(null);
     const [authError, setAuthError] = useState(false);
@@ -174,7 +181,8 @@ function App() {
                 setSession(session);
                 if (session) fetchVisitedPlaces(session.user.id);
             });
-            const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+            const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+                if (event === 'PASSWORD_RECOVERY') setRecovery(true);
                 setSession(session);
                 if (session) fetchVisitedPlaces(session.user.id);
                 else setVisited({});
@@ -223,6 +231,35 @@ function App() {
     }, []);
 
     // --- AUTH ---
+    const appUrl = window.location.origin.includes('localhost') ? 'http://localhost:5173/mappa-italia/' : 'https://cosimode.github.io/mappa-italia/';
+
+    // Password dimenticata: Supabase manda un'email con un link che riporta qui
+    const handleReset = async (e) => {
+        e.preventDefault();
+        setLoading(true); setAuthMessage(null); setAuthError(false);
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: appUrl });
+        setLoading(false);
+        // Stesso messaggio in ogni caso, per non rivelare quali email sono registrate
+        if (error && error.status === 429) { setAuthError(true); setAuthMessage('Troppe richieste ravvicinate. Riprova tra qualche minuto.'); return; }
+        setAuthMessage("Se l'email è registrata, ti ho mandato un link per scegliere una nuova password. Controlla anche lo spam.");
+    };
+
+    const handleNewPassword = async (e) => {
+        e.preventDefault();
+        setRecoveryMsg(null);
+        if (newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword)) {
+            setRecoveryMsg({ bad: true, text: 'Almeno 8 caratteri, con una lettera e un numero.' }); return;
+        }
+        if (newPassword !== newPassword2) { setRecoveryMsg({ bad: true, text: 'Le due password non coincidono.' }); return; }
+        setLoading(true);
+        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        setLoading(false);
+        if (error) { setRecoveryMsg({ bad: true, text: error.message }); return; }
+        setRecovery(false); setNewPassword(''); setNewPassword2('');
+        window.history.replaceState(null, '', window.location.pathname);
+        notify({ kind: 'system', title: 'Password aggiornata', desc: 'Da ora accedi con quella nuova.' }, 3500);
+    };
+
     const handleAuth = async (e) => {
         e.preventDefault();
         setLoading(true); setAuthMessage(null); setAuthError(false);
@@ -235,7 +272,7 @@ function App() {
                 const { data, error } = await supabase.auth.signUp({
                     email, password,
                     options: {
-                        emailRedirectTo: window.location.origin.includes('localhost') ? 'http://localhost:5173' : 'https://cosimode.github.io/mappa-italia/',
+                        emailRedirectTo: appUrl,
                         data: { username }
                     }
                 });
@@ -428,20 +465,21 @@ function App() {
 
     // --- PEZZI DI INTERFACCIA ---
     const renderLeaderboard = () => (
-        <div className="board">
-            <div className="section-head"><span>Classifica</span><span className="mono">comuni</span></div>
-            <ol className="board-list">
+        <div className="registro">
+            <h3 className="sc">Registro dei viaggiatori</h3>
+            <ol>
                 {leaderboard.length > 0 ? leaderboard.map((u, i) => (
-                    <li key={u.user_id || i}>
+                    <li key={u.user_id || i} className={session && u.user_id === session.user.id ? 'me-row' : ''}>
                         <a href={`${window.location.pathname}?u=${u.user_id}&n=${encodeURIComponent(u.username)}`} title={`Guarda la mappa di ${u.username}`}>
-                            <span className="rank">{i + 1}</span>
+                            <span className="rank">{ROMAN[i] || i + 1}.</span>
                             <span className="who">{u.username}</span>
+                            <span className="dots" aria-hidden="true" />
                             <span className="score">{fmt(u.score)}</span>
                         </a>
                     </li>
-                )) : <li className="empty">Ancora nessun esploratore.</li>}
+                )) : <li className="empty">Ancora nessun viaggiatore.</li>}
             </ol>
-            <p className="hint">Tocca un nome per vedere la sua mappa.</p>
+            <p className="hint">Tocca un nome per aprire la sua carta.</p>
         </div>
     );
 
@@ -449,7 +487,7 @@ function App() {
         <>
             <div className="sheet-title">
                 <h2>Passaporto</h2>
-                <span className="mono">{unlockedAchievements.length} / {ACHIEVEMENTS_LIST.length} timbri</span>
+                <span className="label">{unlockedAchievements.length} / {ACHIEVEMENTS_LIST.length} timbri</span>
             </div>
             <div className="stamps">
                 {ACHIEVEMENTS_LIST.map((a, i) => {
@@ -458,7 +496,7 @@ function App() {
                         <div key={a.id} className={`stamp ${on ? 'on' : ''}`} style={{ '--r': `${((i * 37) % 13) - 6}deg` }}>
                             <div className="stamp-ring">{a.icon}</div>
                             <h4>{a.title}</h4>
-                            {!on && <span className="mono">Da sbloccare</span>}
+                            {!on && <span className="label">Da sbloccare</span>}
                             <p>{a.desc}</p>
                         </div>
                     );
@@ -467,143 +505,162 @@ function App() {
         </>
     );
 
+    const owner = isReadOnly ? sharedUsername : userName;
+
     return (
         <div className="app">
-            {/* MAPPA */}
-            <div className="map-wrap">
-                <MapContainer center={[42.0, 12.5]} zoom={6} minZoom={5} zoomControl={false} preferCanvas={true} style={{ height: '100%', width: '100%' }} attributionControl={false}>
-                    <MapUtilities centerTo={mapCenter} />
-                    {geoData && <GeoJSON data={geoData} style={initialStyle} onEachFeature={onEachFeature} />}
-                    {lines && <GeoJSON data={lines.regions} interactive={false} style={{ color: '#1b1b19', weight: 1.4, opacity: 0.85 }} />}
-                    {lines && <GeoJSON data={lines.coast} interactive={false} style={{ color: '#1b1b19', weight: 1.2, opacity: 0.9 }} />}
-                </MapContainer>
+            <div className="frame">
+                {/* CARTA */}
+                <div className="map-wrap">
+                    <MapContainer center={[42.0, 12.5]} zoom={6} minZoom={5} zoomControl={false} preferCanvas={true} style={{ height: '100%', width: '100%' }} attributionControl={false}>
+                        <MapUtilities centerTo={mapCenter} />
+                        <ScaleControl position="bottomleft" imperial={false} maxWidth={160} />
+                        {geoData && <GeoJSON data={geoData} style={initialStyle} onEachFeature={onEachFeature} />}
+                        {lines && <GeoJSON data={lines.coast} interactive={false} style={{ color: '#2f6f9a', weight: 1.8, opacity: 1 }} />}
+                        {lines && <GeoJSON data={lines.regions} interactive={false} style={{ color: '#2b2620', weight: 0.9, opacity: 0.9, dashArray: '6 3 1.5 3' }} />}
+                    </MapContainer>
+                    <div className="north" aria-hidden="true">
+                        <svg width="20" height="36" viewBox="0 0 22 40"><path d="M11 2 L19 36 L11 29 L3 36 Z" fill="#2b2620" /><path d="M11 2 L11 29 L3 36 Z" fill="#fbf8f0" stroke="#2b2620" strokeWidth="1" /></svg>
+                        <span>N</span>
+                    </div>
+                    <span className="coords" aria-hidden="true">47°N · 6°E</span>
+                </div>
+
+                {/* CARTIGLIO */}
+                <section className={`cartiglio ${isMobilePanelOpen ? 'open' : ''}`}>
+                    <header className="c-head" onClick={() => setIsMobilePanelOpen(!isMobilePanelOpen)}>
+                        <p className="label">Foglio personale · scala variabile</p>
+                        <h1>TRACCE</h1>
+                        <p className="sub desk">{owner ? `Carta dei comuni visitati da ${owner}` : 'Carta dei comuni che hai visitato'}</p>
+                        <p className="sub mob">{isMobilePanelOpen ? 'Chiudi il foglio' : `${fmt(visitedCount)} comuni · tocca per aprire`}</p>
+                        <span className={`chev ${isMobilePanelOpen ? 'up' : ''}`} aria-hidden="true" />
+                    </header>
+
+                    <div className="c-body">
+                        {isReadOnly && (
+                            <div className="shared">
+                                <span>Stai guardando la carta di <b>{sharedUsername}</b>.</span>
+                                <a className="btn small" href={window.location.pathname}>Crea la tua</a>
+                            </div>
+                        )}
+
+                        {/* CONTATORE */}
+                        <div className="counter">
+                            <span className="count">{fmt(visitedCount)}</span>
+                            <span className="count-txt">comuni rilevati<br /><i>su {fmt(totalComuni)} del territorio · {progress.toFixed(2).replace('.', ',')}%</i></span>
+                        </div>
+
+                        {session && !isReadOnly && (
+                            <div className="me">
+                                <span>Rilevatore: <b>{userName}</b></span>
+                                <span className="me-actions">
+                                    <button className="link" onClick={handleLogout}>Esci</button>
+                                    <button className="link danger" onClick={handleDeleteAccount}>Elimina account</button>
+                                </span>
+                            </div>
+                        )}
+
+                        {/* ACCESSO */}
+                        {!session && !isReadOnly && (
+                            <div className="auth">
+                                <div className="tabs">
+                                    <button className={isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(true); setIsResetMode(false); setAuthMessage(null); }}>Accedi</button>
+                                    <button className={!isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(false); setIsResetMode(false); setAuthMessage(null); }}>Registrati</button>
+                                </div>
+                                {isResetMode ? (
+                                    <form onSubmit={handleReset}>
+                                        <p className="note">Scrivi l'email dell'account: ti mando un link per scegliere una nuova password.</p>
+                                        <input className="field" type="email" placeholder="Email" aria-label="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email" />
+                                        <button type="submit" disabled={loading} className="btn solid wide">{loading ? 'Un attimo…' : 'Mandami il link'}</button>
+                                        <button type="button" className="link" onClick={() => { setIsResetMode(false); setAuthMessage(null); }}>Torna all'accesso</button>
+                                    </form>
+                                ) : (
+                                <form onSubmit={handleAuth}>
+                                    {!isLoginMode && <input className="field" type="text" placeholder="Nome utente" aria-label="Nome utente" value={username} onChange={e => setUsername(e.target.value)} required />}
+                                    <input className="field" type="email" placeholder="Email" aria-label="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email" />
+                                    <input className="field" type="password" placeholder="Password" aria-label="Password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete={isLoginMode ? 'current-password' : 'new-password'} />
+                                    {!isLoginMode && <p className="note">Almeno 8 caratteri, con una lettera e un numero.</p>}
+                                    <button type="submit" disabled={loading} className="btn solid wide">{loading ? 'Un attimo…' : (isLoginMode ? 'Entra' : 'Crea account')}</button>
+                                    {isLoginMode && <button type="button" className="link" onClick={() => { setIsResetMode(true); setAuthMessage(null); }}>Password dimenticata?</button>}
+                                </form>
+                                )}
+                                {authMessage && <div className={`msg ${authError ? 'bad' : 'ok'}`}>{authMessage}</div>}
+                            </div>
+                        )}
+
+                        {/* RICERCA */}
+                        <div className="group">
+                            <label className="sc" htmlFor="cerca">Cerca un comune</label>
+                            <input id="cerca" className="field line" type="search" placeholder="es. Roma" value={searchText} onChange={e => setSearchText(e.target.value)} />
+                            {searchResults.length > 0 && (
+                                <ul className="results">
+                                    {searchResults.map(f => (
+                                        <li key={getComuneId(f)}><button onClick={() => handleSelectComune(f)}>{f.properties.name}<span>{f.properties.prov_name}</span></button></li>
+                                    ))}
+                                </ul>
+                            )}
+                            {!isReadOnly && (
+                                <button onClick={handleGPS} className="btn wide" disabled={loading || !geoData}>
+                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" fill="currentColor" /><path d="M12 1v3M12 20v3M1 12h3M20 12h3" /></svg>
+                                    {loading ? 'Cerco dove sei…' : 'Segna dove sono ora'}
+                                </button>
+                            )}
+                        </div>
+
+                        {/* LEGENDA E MATITE */}
+                        <div className="group">
+                            <h3 className="sc">Legenda</h3>
+                            <div className="legend">
+                                <span className="sw" style={{ background: selectedColor }} /><span>Comune visitato</span>
+                                <svg width="44" height="6" aria-hidden="true"><line x1="0" y1="3" x2="44" y2="3" stroke="#2b2620" strokeWidth="1.4" strokeDasharray="6 2 1.5 2" /></svg><span>Confine regionale</span>
+                                <svg width="44" height="6" aria-hidden="true"><line x1="0" y1="3" x2="44" y2="3" stroke="#2f6f9a" strokeWidth="2.2" /></svg><span>Linea di costa</span>
+                            </div>
+                            {!isReadOnly && (
+                                <div className="pencils" role="group" aria-label="Colore della matita">
+                                    {PALETTE.map(p => (
+                                        <button key={p.color} className={`pencil ${selectedColor === p.color ? 'on' : ''}`} style={{ '--c': p.color }} onClick={() => setSelectedColor(p.color)} aria-label={p.name} aria-pressed={selectedColor === p.color} title={p.name} />
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* AZIONI */}
+                        {session && !isReadOnly && (
+                            <div className="actions">
+                                <button onClick={() => setStatsModal(true)} className="btn solid">Statistiche</button>
+                                <button onClick={() => setAchievementsModal(true)} className="btn">Passaporto · {unlockedAchievements.length}</button>
+                                <button onClick={makePostcard} className="btn" disabled={postcardBusy || !visitedCount}>{postcardBusy ? 'Disegno…' : 'Cartolina'}</button>
+                                <button onClick={shareMap} className="btn">Copia il link</button>
+                            </div>
+                        )}
+
+                        {renderLeaderboard()}
+
+                        <footer className="foot">
+                            <p>
+                                <button className="link" onClick={() => setInfoModal(true)}>Cosa vale come visita?</button>
+                                <a href="https://ko-fi.com/depas" target="_blank" rel="noopener noreferrer">Offrimi un caffè</a>
+                                <a href="https://github.com/cosimode" target="_blank" rel="noreferrer">GitHub</a>
+                            </p>
+                            <p className="tiny">Tracce · di Cosimo De Pasquale · confini © ISTAT, elaborazione Openpolis (CC BY 4.0)</p>
+                        </footer>
+                    </div>
+                </section>
             </div>
 
             {!geoData && (
                 <div className="loader">
-                    <div className="loader-word">Tracce</div>
-                    <p className="mono">{mapError ? 'Non riesco a scaricare i confini. Ricarica la pagina.' : `Disegno ${fmt(7896)} comuni…`}</p>
+                    <p className="label">Foglio personale · in preparazione</p>
+                    <div className="loader-word">TRACCE</div>
+                    <p className="sub">{mapError ? 'Non riesco a scaricare i confini. Ricarica la pagina.' : `Traccio ${fmt(7896)} comuni…`}</p>
                     {!mapError && <div className="loader-bar"><i /></div>}
                 </div>
             )}
 
-            {/* CLASSIFICA (desktop) */}
-            <aside className="board-panel">{renderLeaderboard()}</aside>
-
-            {/* DIARIO */}
-            <section className={`diary ${isMobilePanelOpen ? 'open' : ''}`}>
-                <header className="diary-head" onClick={() => setIsMobilePanelOpen(!isMobilePanelOpen)}>
-                    <div>
-                        <h1>Tracce</h1>
-                        <p className="tagline">
-                            <span className="desk">{isReadOnly ? `L'Italia di ${sharedUsername}` : "L'Italia che hai attraversato"}</span>
-                            <span className="mob">{isMobilePanelOpen ? 'Chiudi' : `${fmt(visitedCount)} comuni · tocca per aprire`}</span>
-                        </p>
-                    </div>
-                    <span className={`chev ${isMobilePanelOpen ? 'up' : ''}`} aria-hidden="true" />
-                </header>
-
-                <div className="diary-body">
-                    {isReadOnly && (
-                        <div className="shared">
-                            <span className="mono">Stai guardando la mappa di</span>
-                            <b>{sharedUsername}</b>
-                            <a className="btn small" href={window.location.pathname}>Crea la tua</a>
-                        </div>
-                    )}
-
-                    {/* CONTATORE */}
-                    <div className="counter">
-                        <div className="count">{fmt(visitedCount)}<span>/ {fmt(totalComuni)}</span></div>
-                        <div className="bar"><i style={{ width: `${Math.max(progress, visitedCount ? 0.6 : 0)}%`, background: selectedColor }} /></div>
-                        <p className="mono">{progress.toFixed(2).replace('.', ',')}% d'Italia colorata</p>
-                    </div>
-
-                    {session && !isReadOnly && (
-                        <div className="me">
-                            <span>Ciao <b>{userName}</b></span>
-                            <span className="me-actions">
-                                <button className="link" onClick={handleLogout}>Esci</button>
-                                <button className="link danger" onClick={handleDeleteAccount}>Elimina account</button>
-                            </span>
-                        </div>
-                    )}
-
-                    {/* ACCESSO */}
-                    {!session && !isReadOnly && (
-                        <div className="auth">
-                            <div className="tabs">
-                                <button className={isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(true); setAuthMessage(null); }}>Accedi</button>
-                                <button className={!isLoginMode ? 'on' : ''} onClick={() => { setIsLoginMode(false); setAuthMessage(null); }}>Registrati</button>
-                            </div>
-                            <form onSubmit={handleAuth}>
-                                {!isLoginMode && <input className="field" type="text" placeholder="Nome utente" value={username} onChange={e => setUsername(e.target.value)} required />}
-                                <input className="field" type="email" placeholder="Email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="email" />
-                                <input className="field" type="password" placeholder="Password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete={isLoginMode ? 'current-password' : 'new-password'} />
-                                {!isLoginMode && <p className="note">Almeno 8 caratteri, con una lettera e un numero.</p>}
-                                <button type="submit" disabled={loading} className="btn solid wide">{loading ? 'Un attimo…' : (isLoginMode ? 'Entra' : 'Crea account')}</button>
-                            </form>
-                            {authMessage && <div className={`msg ${authError ? 'bad' : 'ok'}`}>{authMessage}</div>}
-                        </div>
-                    )}
-
-                    {/* RICERCA */}
-                    <div className="group">
-                        <label className="mono" htmlFor="cerca">Cerca un comune</label>
-                        <input id="cerca" className="field" type="search" placeholder="Es. Monteparano" value={searchText} onChange={e => setSearchText(e.target.value)} />
-                        {searchResults.length > 0 && (
-                            <ul className="results">
-                                {searchResults.map(f => (
-                                    <li key={getComuneId(f)}><button onClick={() => handleSelectComune(f)}>{f.properties.name}<span>{f.properties.prov_name}</span></button></li>
-                                ))}
-                            </ul>
-                        )}
-                        {!isReadOnly && (
-                            <button onClick={handleGPS} className="btn wide" disabled={loading || !geoData}>
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" fill="currentColor" /><path d="M12 1v3M12 20v3M1 12h3M20 12h3" /></svg>
-                                {loading ? 'Cerco dove sei…' : 'Colora dove sono ora'}
-                            </button>
-                        )}
-                    </div>
-
-                    {/* EVIDENZIATORI */}
-                    {!isReadOnly && (
-                        <div className="group">
-                            <label className="mono">Evidenziatore</label>
-                            <div className="markers">
-                                {PALETTE.map(p => (
-                                    <button key={p.color} className={`marker ${selectedColor === p.color ? 'on' : ''}`} style={{ '--c': p.color }} onClick={() => setSelectedColor(p.color)} aria-label={p.name} title={p.name} />
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    {/* AZIONI */}
-                    {session && !isReadOnly && (
-                        <div className="actions">
-                            <button onClick={() => setStatsModal(true)} className="btn solid">Statistiche</button>
-                            <button onClick={() => setAchievementsModal(true)} className="btn">Passaporto · {unlockedAchievements.length}</button>
-                            <button onClick={makePostcard} className="btn" disabled={postcardBusy || !visitedCount}>{postcardBusy ? 'Disegno…' : 'Crea la cartolina'}</button>
-                            <button onClick={shareMap} className="btn">Copia il link</button>
-                            <button onClick={() => setLeaderboardModal(true)} className="btn mob-only wide2">Classifica</button>
-                        </div>
-                    )}
-
-                    <footer className="foot">
-                        <a href="https://ko-fi.com/depas" target="_blank" rel="noopener noreferrer" className="btn ghost wide">Offrimi un caffè</a>
-                        <p>
-                            <button className="link" onClick={() => setInfoModal(true)}>Cosa vale come visita?</button>
-                            <a href="https://github.com/cosimode" target="_blank" rel="noreferrer">GitHub</a>
-                        </p>
-                        <p className="mono">Tracce · di Cosimo De Pasquale · confini © ISTAT, elaborazione Openpolis (CC BY 4.0)</p>
-                    </footer>
-                </div>
-            </section>
-
             {/* COMUNE: AGGIUNGI O DETTAGLIO */}
             {modal.isOpen && modal.feature && (
                 <Overlay onClose={closeModal}>
-                    <p className="mono">{modal.feature.properties.prov_name} · {modal.feature.properties.reg_name}</p>
+                    <p className="label">{modal.feature.properties.prov_name} · {modal.feature.properties.reg_name}</p>
                     <h2 className="place">{modal.feature.properties.name}</h2>
                     {modal.type === 'ADD' ? (
                         <>
@@ -611,7 +668,7 @@ function App() {
                             {useDate && <input type="date" className="field" value={visitDate} onChange={e => setVisitDate(e.target.value)} />}
                             <div className="sheet-actions">
                                 <button className="btn" onClick={closeModal}>Annulla</button>
-                                <button className="btn solid" onClick={confirmAdd}><i className="dot" style={{ background: selectedColor }} />Colora</button>
+                                <button className="btn solid" onClick={confirmAdd}><i className="dot" style={{ background: selectedColor }} />Segna come visitato</button>
                             </div>
                         </>
                     ) : (
@@ -620,7 +677,7 @@ function App() {
                                 <i className="dot big" style={{ background: showColor(modalVisit?.color) }} />
                                 <div>
                                     <b>Visitato</b>
-                                    {modalVisit?.date && <span className="mono">{new Date(modalVisit.date + 'T12:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}</span>}
+                                    {modalVisit?.date && <span className="label">{new Date(modalVisit.date + 'T12:00').toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}</span>}
                                 </div>
                             </div>
                             <div className="sheet-actions">
@@ -651,7 +708,7 @@ function App() {
                         </div>
                     )}
                     {insights?.north && insights.best && (
-                        <p className="mono extremes">Punti estremi · nord {insights.north.properties.name} · sud {insights.south.properties.name} · ovest {insights.west.properties.name} · est {insights.east.properties.name}</p>
+                        <p className="label extremes">Punti estremi · nord {insights.north.properties.name} · sud {insights.south.properties.name} · ovest {insights.west.properties.name} · est {insights.east.properties.name}</p>
                     )}
                     <ul className="rows">
                         {stats.length === 0 && <li className="empty">Colora un comune per vedere le tue statistiche.</li>}
@@ -667,17 +724,27 @@ function App() {
                 </Overlay>
             )}
 
-            {leaderboardModal && (
-                <Overlay onClose={() => setLeaderboardModal(false)}>
-                    {renderLeaderboard()}
-                    <div className="sheet-actions"><button className="btn" onClick={() => setLeaderboardModal(false)}>Chiudi</button></div>
-                </Overlay>
-            )}
-
             {achievementsModal && (
                 <Overlay onClose={() => setAchievementsModal(false)} wide>
                     {renderAchievements()}
                     <div className="sheet-actions"><button className="btn solid" onClick={() => setAchievementsModal(false)}>Chiudi</button></div>
+                </Overlay>
+            )}
+
+            {recovery && (
+                <Overlay onClose={() => setRecovery(false)}>
+                    <p className="label">Recupero dell'account</p>
+                    <h2 className="place small">Scegli una nuova password</h2>
+                    <form onSubmit={handleNewPassword} className="auth">
+                        <input className="field" type="password" placeholder="Nuova password" aria-label="Nuova password" value={newPassword} onChange={e => setNewPassword(e.target.value)} required autoComplete="new-password" autoFocus />
+                        <input className="field" type="password" placeholder="Ripeti la password" aria-label="Ripeti la password" value={newPassword2} onChange={e => setNewPassword2(e.target.value)} required autoComplete="new-password" />
+                        <p className="note">Almeno 8 caratteri, con una lettera e un numero.</p>
+                        {recoveryMsg && <div className={`msg ${recoveryMsg.bad ? 'bad' : 'ok'}`}>{recoveryMsg.text}</div>}
+                        <div className="sheet-actions">
+                            <button type="button" className="btn" onClick={() => setRecovery(false)}>Più tardi</button>
+                            <button type="submit" className="btn solid" disabled={loading}>{loading ? 'Salvo…' : 'Salva la password'}</button>
+                        </div>
+                    </form>
                 </Overlay>
             )}
 
@@ -745,22 +812,27 @@ function km([la1, lo1], [la2, lo2]) {
     return 2 * 6371 * Math.asin(Math.sqrt(h));
 }
 
-// Disegna la cartolina 1080x1350 (formato post/storia) su un canvas e la restituisce come PNG
+// Disegna la cartolina 1080x1350 (formato post) nello stile della tavoletta e la restituisce come PNG
 async function drawPostcard({ geoData, lines, visited, name, insights, total }) {
-    await Promise.all([document.fonts.load('400 120px Anton'), document.fonts.load('500 30px "JetBrains Mono"'), document.fonts.load('600 30px Inter')]);
+    await Promise.all([document.fonts.load('500 120px Archivo'), document.fonts.load('italic 400 30px Archivo'), document.fonts.load('600 24px "Archivo Narrow"')]);
     const W = 1080, H = 1350, cv = document.createElement('canvas');
     cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
-    const INK = '#1b1b19', PAPER = '#e8e5de';
+    const INK = '#2b2620', PAPER = '#efe9da', SHEET = '#fbf8f0', SEA = '#2f6f9a', MUTED = '#5a5247';
 
+    // Foglio con doppia cornice
     ctx.fillStyle = PAPER; ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = 'rgba(27,27,25,.07)'; ctx.lineWidth = 1;
-    for (let x = 0; x <= W; x += 60) { ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, H); ctx.stroke(); }
-    for (let y = 0; y <= H; y += 60) { ctx.beginPath(); ctx.moveTo(0, y + .5); ctx.lineTo(W, y + .5); ctx.stroke(); }
+    ctx.strokeStyle = INK; ctx.lineWidth = 1.5; ctx.strokeRect(36, 36, W - 72, H - 72);
+    ctx.lineWidth = 4; ctx.strokeRect(46, 46, W - 92, H - 92);
+    const mx = 48, my = 48, mw = W - 96, mh = 1040;
+    ctx.fillStyle = SHEET; ctx.fillRect(mx, my, mw, mh);
+    ctx.save(); ctx.beginPath(); ctx.rect(mx, my, mw, mh); ctx.clip();
+    ctx.strokeStyle = 'rgba(127,166,189,.45)'; ctx.lineWidth = 1;
+    for (let y = my; y < my + mh; y += 7) { ctx.beginPath(); ctx.moveTo(mx, y + .5); ctx.lineTo(mx + mw, y + .5); ctx.stroke(); }
 
-    // Proiezione semplice: longitudine schiacciata dal coseno della latitudine media dell'Italia
+    // Proiezione semplice: longitudine schiacciata dal coseno della latitudine media
     const k = Math.cos(41.8 * Math.PI / 180), lon0 = 6.6, lon1 = 18.6, lat0 = 35.4, lat1 = 47.1;
-    const box = { x: 60, y: 250, w: 960, h: 860 };
+    const box = { x: mx + 40, y: my + 30, w: mw - 80, h: mh - 60 };
     const sc = Math.min(box.w / ((lon1 - lon0) * k), box.h / (lat1 - lat0));
     const ox = box.x + (box.w - (lon1 - lon0) * k * sc) / 2, oy = box.y + (box.h - (lat1 - lat0) * sc) / 2;
     const P = ([lng, lat]) => [ox + (lng - lon0) * k * sc, oy + (lat1 - lat) * sc];
@@ -774,30 +846,31 @@ async function drawPostcard({ geoData, lines, visited, name, insights, total }) 
     };
 
     ctx.beginPath(); geoData.features.forEach(f => trace(f.geometry));
-    ctx.fillStyle = '#f4f1ea'; ctx.fill('evenodd');
+    ctx.fillStyle = SHEET; ctx.fill('evenodd');
     geoData.features.forEach(f => {
         const v = visited[getComuneId(f)];
         if (!v) return;
         ctx.beginPath(); trace(f.geometry); ctx.fillStyle = showColor(v.color); ctx.fill('evenodd');
     });
     ctx.lineJoin = 'round';
-    ctx.beginPath(); traceLines(lines.regions); ctx.strokeStyle = INK; ctx.lineWidth = 1.6; ctx.stroke();
-    ctx.beginPath(); traceLines(lines.coast); ctx.lineWidth = 1.8; ctx.stroke();
+    ctx.beginPath(); traceLines(lines.coast); ctx.strokeStyle = SEA; ctx.lineWidth = 2.2; ctx.stroke();
+    ctx.beginPath(); traceLines(lines.regions); ctx.strokeStyle = INK; ctx.lineWidth = 1.2; ctx.setLineDash([8, 3, 2, 3]); ctx.stroke(); ctx.setLineDash([]);
+    ctx.restore();
+    ctx.lineWidth = 4; ctx.strokeStyle = INK; ctx.beginPath(); ctx.moveTo(48, my + mh); ctx.lineTo(W - 48, my + mh); ctx.stroke();
 
-    // Testi
-    ctx.fillStyle = INK; ctx.textBaseline = 'alphabetic';
-    ctx.font = '400 150px Anton'; ctx.fillText('TRACCE', 60, 190);
-    ctx.font = '500 26px "JetBrains Mono"'; ctx.fillStyle = '#6e6b63';
-    ctx.textAlign = 'right'; ctx.fillText(name ? `L'Italia di ${name}` : "L'Italia che ho attraversato", W - 60, 186); ctx.textAlign = 'left';
-
+    // Cartiglio
     const count = Object.keys(visited).length;
-    ctx.fillStyle = INK; ctx.fillRect(60, 1150, W - 120, 2);
-    ctx.font = '400 120px Anton'; ctx.fillText(count.toLocaleString('it-IT'), 60, 1290);
-    const cw = ctx.measureText(count.toLocaleString('it-IT')).width;
-    ctx.font = '600 30px Inter'; ctx.fillText('comuni visitati', 60 + cw + 24, 1230);
-    ctx.font = '500 24px "JetBrains Mono"'; ctx.fillStyle = '#6e6b63';
-    ctx.fillText(`su ${total.toLocaleString('it-IT')} · ${insights ? insights.regions : 0}/20 regioni`, 60 + cw + 24, 1268);
-    ctx.textAlign = 'right'; ctx.fillText('cosimode.github.io/mappa-italia', W - 60, 1310);
+    ctx.fillStyle = INK; ctx.textBaseline = 'alphabetic';
+    ctx.font = '600 22px "Archivo Narrow"'; ctx.fillStyle = MUTED;
+    ctx.letterSpacing = '4px'; ctx.fillText('FOGLIO PERSONALE', 80, my + mh + 52);
+    ctx.textAlign = 'right'; ctx.letterSpacing = '1px'; ctx.fillText('COSIMODE.GITHUB.IO/MAPPA-ITALIA', W - 80, my + mh + 52); ctx.textAlign = 'left';
+    ctx.fillStyle = INK; ctx.font = '500 96px Archivo'; ctx.letterSpacing = '28px'; ctx.fillText('TRACCE', 76, my + mh + 150);
+    ctx.letterSpacing = '0px';
+    ctx.font = 'italic 400 30px Archivo'; ctx.fillText(name ? `di ${name}` : 'la mia Italia', 80, my + mh + 196);
+    ctx.textAlign = 'right';
+    ctx.font = '500 120px Archivo'; ctx.fillText(count.toLocaleString('it-IT'), W - 80, my + mh + 150);
+    ctx.font = 'italic 400 26px Archivo'; ctx.fillStyle = MUTED;
+    ctx.fillText(`comuni su ${total.toLocaleString('it-IT')} · ${insights ? insights.regions : 0}/20 regioni`, W - 80, my + mh + 196);
 
     return new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error('toBlob'))), 'image/png'));
 }

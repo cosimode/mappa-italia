@@ -1,21 +1,22 @@
 # Tracce
 
-**La mappa dei comuni italiani che hai visitato.** Ti registri, colori i posti dove sei stato e vedi crescere la tua Italia, comune dopo comune.
+**La carta dei comuni italiani che hai visitato.** Ti registri, segni i posti dove sei stato e vedi crescere la tua Italia, comune dopo comune. La grafica si ispira alle tavolette topografiche dell'Istituto Geografico Militare.
 
 **[Apri Tracce → cosimode.github.io/mappa-italia](https://cosimode.github.io/mappa-italia/)**
 
-![Tracce: la mappa con i comuni colorati, il diario a sinistra e la classifica a destra](docs/screenshot.png)
+![Tracce: la carta d'Italia con i comuni visitati e il cartiglio a destra](docs/screenshot.png)
 
 ## Cosa si può fare
 
-- **Colorare i comuni visitati** cliccando sulla mappa, con otto colori a evidenziatore e, se vuoi, la data della visita.
+- **Segnare i comuni visitati** cliccando sulla carta, con otto matite (terra di Siena, verde bosco, blu mare…) e, se vuoi, la data della visita.
 - **Colorare il comune in cui ti trovi** con un tocco, usando la posizione del telefono.
 - **Cercare** uno qualsiasi dei 7.896 comuni italiani.
 - **Statistiche:** regioni e province toccate, la regione che conosci meglio, i tuoi punti estremi e la distanza tra il comune più a nord e quello più a sud.
 - **Passaporto:** nove obiettivi da sbloccare, come timbri (Roma, le isole, tutte le 20 regioni…).
-- **Classifica** degli esploratori, con le mappe degli altri da guardare.
+- **Registro dei viaggiatori:** la classifica, con le carte degli altri da guardare.
 - **Cartolina:** un'immagine della tua mappa pronta da condividere sui social.
-- **Link condivisibile** alla propria mappa, in sola lettura.
+- **Link condivisibile** alla propria carta, in sola lettura.
+- **Account completo:** registrazione con conferma via email, recupero della password, eliminazione dell'account. Le email sono personalizzate in italiano (`supabase/email`).
 - **Installabile come app** sul telefono (PWA).
 
 ## Come funziona
@@ -27,7 +28,7 @@
 | Confini | TopoJSON dei comuni ISTAT (elaborazione Openpolis), salvato nel progetto |
 | Account e dati | Supabase: autenticazione e PostgreSQL |
 | Sicurezza dei dati | Row Level Security: ogni utente può leggere e scrivere solo le proprie visite |
-| Pubblicazione | GitHub Pages |
+| Pubblicazione | GitHub Pages, con un'azione programmata che tiene attivo il database |
 
 Alcune scelte tecniche:
 

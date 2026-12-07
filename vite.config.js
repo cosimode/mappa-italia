@@ -13,8 +13,8 @@ export default defineConfig({
                 name: 'Tracce - Mappa Italia',
                 short_name: 'Tracce',
                 description: 'Traccia i comuni visitati in Italia',
-                theme_color: '#e8e5de',
-                background_color: '#e8e5de',
+                theme_color: '#efe9da',
+                background_color: '#efe9da',
                 display: 'standalone',
                 orientation: 'portrait',
                 icons: [

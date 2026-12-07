@@ -1,0 +1,21 @@
+Modelli email di Supabase per Tracce
+Dove incollarli: Supabase > Authentication > Emails (o Email Templates).
+Per ogni modello copia l'oggetto qui sotto nel campo "Subject" e il contenuto del file .html nel campo del messaggio (vista "Source").
+
+Confirm signup  ->  conferma-registrazione.html
+    Oggetto: Conferma il tuo account su Tracce
+
+Reset password  ->  reimposta-password.html
+    Oggetto: Scegli una nuova password per Tracce
+
+Magic link  ->  link-di-accesso.html
+    Oggetto: Il tuo link di accesso a Tracce
+
+Change email address  ->  cambio-email.html
+    Oggetto: Conferma il nuovo indirizzo email
+
+Invite user  ->  invito.html
+    Oggetto: Sei stato invitato su Tracce
+
+Reauthentication  ->  codice-verifica.html
+    Oggetto: Il tuo codice di verifica per Tracce
